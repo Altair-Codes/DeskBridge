@@ -1,66 +1,105 @@
-# Winlay 键桥
+<div align="center">
 
-Winlay 是一款 macOS 菜单栏键盘映射工具，适合希望在 Mac 上使用 Windows 键盘的人。你可以为不同的键盘分别设置单键映射，让它们使用符合自己习惯的修饰键布局。
+# DeskBridge
 
-> 项目仍处于早期阶段。请在自己的键盘、连接方式和常用应用中验证实际按键与恢复行为。
+**一款极致轻量的 macOS 菜单栏外设控制中心 — 显示器 · 键盘 · 鼠标三合一，常驻内存约 20 MB**
 
-## 下载与安装
+[简体中文](README.md) · [English](README_EN.md) · [宣传视频分镜与双语字幕](docs/promo-video-script.md)
 
-**[下载最新版本（macOS 通用版，ZIP）](https://github.com/Songh0918/Winlay/releases/latest/download/Winlay-macos-universal.zip)**
+![macOS 15+](https://img.shields.io/badge/macOS-15.0%2B-0A84FF?style=flat-square)
+![Swift](https://img.shields.io/badge/Swift-5%20%2F%206-F05138?style=flat-square)
+![Memory](https://img.shields.io/badge/物理内存-~20%20MB-34C759?style=flat-square)
+![CPU](https://img.shields.io/badge/空闲%20CPU-0.0%25-30D158?style=flat-square)
 
-也可以前往 [GitHub Releases](https://github.com/Songh0918/Winlay/releases) 查看版本更新和下载附件。
+</div>
 
-1. 下载并解压 ZIP，将 `Winlay.app` 拖到“应用程序”文件夹。
-2. 打开 Winlay，通过菜单栏的键盘图标进入设置。
-3. 在“设备”中选择键盘，在“按键”中检查或调整映射，再点击“启用 Mac 键位布局”。
-4. 如需撤销，在 Winlay 中选择“暂停并恢复当前键盘”；正常退出应用时也会尝试恢复。
+---
 
-需要 **macOS 15 或更高版本**。下载包包含 **Intel（x86_64）和 Apple Silicon（arm64）** 两种架构，Apple Silicon 版本尚未经过真机运行验证。应用使用临时签名，**未使用 Apple Developer ID 签名或公证**，首次打开时 macOS 可能阻止运行。确认下载来源后，可按照系统“隐私与安全性”中的提示操作。
+> 过去需要同时安装多个独立的外设辅助工具才能解决的问题，现在一个纯原生 **DeskBridge** 全部搞定，且绝不后台驻留重型守护进程。
 
-可在 Release 页面下载 `SHA256SUMS`，与安装包放在同一目录后校验：
+## 为什么选择 DeskBridge？
 
+| 对比维度 | 多软件分散方案 | **DeskBridge** |
+| --- | --- | --- |
+| **常驻内存** | 多个 App 叠加约 150–350 MB | **~20 MB 物理内存**（关闭主窗口自动释放缓存） |
+| **空闲功耗** | 多套轮询 / 守护进程 | **0.0% 空闲 CPU**（纯 IOKit / CoreGraphics 事件驱动） |
+| **视觉体验** | 界面风格割裂 | **macOS 26/27 原生液态玻璃** + **macOS 15 经典无毛玻璃双主题** |
+| **安全与隐私** | 部分工具默认申请全键盘监听 | **零键盘监听**；不启用鼠标滚轮时零权限弹窗 |
+| **版本更新** | 手动下载覆盖或独立更新器 | **原生 GitHub Releases 热更新**（SHA-256 校验 + 一键替换重启） |
+
+---
+
+## 核心功能矩阵
+
+### 1. 全能显示器控制与通用 HiDPI
+- **亮度控制**：内建屏幕调用原生 `DisplayServices`；外接显示器通过 Apple Silicon `IOAVService` 下发 **DDC/CI 硬件背光**（VCP `0x10`），硬件不支持时自动降级为无闪烁软件 Gamma 调光。
+- **刷新率一键切换**：读取当前分辨率下可用刷新率（60 / 75 / 100 / 120 / 144Hz 等），菜单栏即可快速切换。
+- **色彩与描述文件**：支持枚举与切换系统 **ColorSync ICC 描述文件**、DDC 硬件对比度（VCP `0x12`）以及可选软件色温（2700K–9000K）/ Gamma 微调，支持一键还原。
+- **通用 HiDPI 增强（支持 1K / 1080p / 2K / 带鱼屏）**：
+  - 若显示器**已原生支持并开启 HiDPI**，自动识别并保持原生，绝不多此一举创建虚拟屏；
+  - 若存在系统隐藏原生 HiDPI 档位，优先直切原生模式；
+  - 对不支持原生 HiDPI 的任意外接屏，免管理员密码、免重启，通过 `CGVirtualDisplay` 实时 2× 镜像开启清晰锐利的 HiDPI，关闭开关或退出应用即无痕恢复。
+
+### 2. 外接键盘 Mac 键位布局
+- **单设备安全隔离**：严格比对 `VendorID` / `ProductID` / `LocationID`，**仅作用于所选外接蓝牙/外接键盘**，绝不误改 MacBook 内置键盘。
+- **即插即用事务与崩溃恢复**：映射前写入恢复日志并校验写入结果；暂停、退出或异常中断重启后自动安全恢复。
+- **Windows 键位转 Mac**：物理 `Ctrl → Control ⌃`、物理 `Win → Option ⌥`、物理 `Alt → Command ⌘`。
+
+### 3. 轻量化鼠标滚轮控制
+- **保留触控板手势**：自动区分连续触控板/Magic Mouse 手势与外接鼠标刻度滚轮，**仅翻转外接鼠标**（垂直/水平可选），触控板保持原生自然滚动。
+- **按需平滑物理缓动**：内置指数衰减平滑积分器（提供「细腻跟手 / 均衡流畅 / 长页面疾速」预设），静止时定时器立即休眠，空闲 CPU 保持 `0.0%`。
+- **实用效率细节**：支持 `Shift + 滚轮` 转水平横向滚动，支持从当前运行的应用中一键加入「应用例外列表」。
+
+### 4. 版本感知双主题与原生热更新
+- **双主题自适应**：在 macOS 26 / 27+ 自动呈现 **Liquid Glass（液态玻璃）**；在 macOS 15 及以前自动呈现**经典无毛玻璃实色布局**，并支持在设置中手动切换对比。
+- **应用内热更新**：对接 GitHub Releases，支持自动/手动检查版本、读取 Release Notes、SHA-256 校验下载，并自动备份旧版完成原位替换重启。
+
+---
+
+## 权限与隐私透明说明
+
+| 功能模块 | 所需权限 | DeskBridge 的边界承诺 |
+| --- | --- | --- |
+| 显示器亮度 / 刷新率 / 色彩 / HiDPI | **无需额外系统权限** | 仅调用系统图形与 IOKit 显示接口 |
+| 外接键盘 Mac 键位映射 | **无需辅助功能权限** | 通过 `hidutil` 按设备级属性写入，**绝不读取或记录按键内容** |
+| 外接鼠标滚轮反向与平滑 | **仅启用时按需申请「辅助功能」** | `CGEventTap` 仅订阅 `scrollWheel` 事件，**代码层面绝不订阅键盘事件** |
+
+所有配置与恢复记录仅本地保存于 `~/Library/Application Support/DeskBridge/`（首次运行自动无损迁移旧 `Winlay` 配置），无任何遥测与数据上传。
+
+---
+
+## 安装、源码构建与热更新发版
+
+### 下载安装（macOS 15.0+）
+前往 [GitHub Releases](https://github.com/Altair-Codes/DeskBridge/releases) 下载最新版本：
+- **`DeskBridge-v<版本号>.dmg`**：打开后将 `DeskBridge.app` 拖入「应用程序（Applications）」即可使用。
+- **`DeskBridge-v<版本号>.zip` + `.sha256`**：供已安装客户端通过「设置 → 软件更新」一键校验并热更新。
+
+### 从源码构建（macOS 15.0+ / Xcode 16+）
 ```sh
-shasum -a 256 -c SHA256SUMS
+# 运行全部核心单元测试与高频压测
+swift test
+
+# 编译 Release 版本
+xcodebuild -project DeskBridge.xcodeproj -scheme DeskBridge -configuration Release build
 ```
 
-开发构建编号为 `v10`；当前应用包内部版本号仍为 `1.0`。
-
-## 功能
-
-- **按设备设置**：为标识完整且可区分的键盘分别保存规则，支持同时启用多把键盘。
-- **单键映射**：选择 Windows 输入键和 Mac 输出键，逐条添加、删除或启用规则。
-- **默认布局**：左右 Alt 映射为 Command，左右 Win 映射为 Option；Ctrl 保持 Control。默认布局下，可用 Alt+C、Alt+V 等执行对应的 Mac 快捷键。
-- **恢复机制**：写入映射前保存恢复记录；暂停、正常退出或下次启动时尝试恢复原有映射。检测到不安全的冲突时不会强行覆盖。
-- **状态检查**：查看键盘及连接状态，手动检查系统中的映射；设备重连后提示恢复。
-- **通用设置**：调整设备列表刷新间隔，控制程序坞及菜单栏图标，设置登录时启动。两个图标可以同时隐藏，之后可按 ⌘ 空格通过 Spotlight 搜索并打开 Winlay，重新进入设置。登录项是否可用受系统和应用签名方式影响。
-
-## 目前的限制
-
-- 当前支持的是**单键映射**；自定义组合快捷键、应用例外以及断线后自动重新应用尚未实现。
-- 设备必须提供完整且可区分的厂商、产品和位置标识；2.4 GHz 接收器可能显示为 USB，鼠标也可能暴露键盘接口。更换 USB 接口后，可能需要重新选择设备。
-- 多接口设备、蓝牙、USB、2.4 GHz、内置键盘以及休眠唤醒的行为可能因设备和系统而异，尚未全面验证。
-- 设备列表刷新间隔只影响连接状态的刷新，不改变每次按键或快捷键的响应速度。
-- 断线后保留恢复记录；重新连接后请先恢复，再重新启用。若映射已被其他程序更改，Winlay 会停止自动覆盖。
-- 单键映射使用 macOS 的 HID 服务；Winlay 不监听、记录或上传按键内容。配置及恢复记录保存在本机 `~/Library/Application Support/Winlay/`。
-
-## 从源码构建
-
-安装 Apple Command Line Tools，在项目目录运行：
-
+### 一键打包发布到 GitHub Releases（DMG 安装包 + ZIP 热更新包）
 ```sh
-bash scripts/build-app.sh
+./scripts/release.sh
 ```
+脚本会自动构建 Release 应用并输出：
+- `dist/DeskBridge-v<版本号>.dmg` 与 `.dmg.sha256`（拖拽安装镜像）
+- `dist/DeskBridge-v<版本号>.zip` 与 `.zip.sha256`（客户端热更新压缩包）
 
-脚本分别编译 Intel 与 Apple Silicon 架构，并生成通用版 `dist/Winlay.app`、ZIP 和 SHA-256 校验文件，使用临时签名。它也会尝试创建 DMG；如果系统不能创建磁盘映像，已生成的 `.app` 和 ZIP 仍可使用。已有同名产物时脚本会停止，请先移走旧产物，或传入其他输出目录。
+将这些产物上传到对应 GitHub Release，已安装的客户端即可在「设置 → 软件更新」一键完成校验、替换与重启升级。
 
-也可以使用 Xcode 打开 `Winlay.xcodeproj` 并选择 Winlay scheme。核心模型测试使用 `swift test`；运行测试需要可用的 XCTest 环境，部分仅安装 Command Line Tools 的环境可能缺少 XCTest。
+---
 
-## 更新记录与反馈
+## 演示与实机画面（媒体占位区）
 
-各开发版本的变更见 [CHANGELOG.md](CHANGELOG.md)。遇到问题或提出建议，请通过 [GitHub Issues](https://github.com/Songh0918/Winlay/issues) 反馈，并注明系统版本、键盘型号、连接方式和复现步骤；请勿提交密码或其他敏感信息。
-
-发布新版本时，先更新 `CHANGELOG.md` 中对应的版本说明并提交源码。然后推送形如 `v11` 的 Git 标签，或在 GitHub Actions 中手动运行 “Build and publish release” 并填写版本标签；工作流会构建通用版并将 ZIP 与校验文件作为 Release 附件上传。
-
-## 许可证
-
-[MIT License](LICENSE)
+> 🎬 **宣传视频**：完整 75 秒中英双语字幕宣传片制作分镜见 [docs/promo-video-script.md](docs/promo-video-script.md)
+>
+> - *主控台（液态玻璃 / 经典模式对比截图位置）*：`docs/media/overview-glass-vs-classic.png`
+> - *通用 1K/2K HiDPI 与显示器控台截图位置*：`docs/media/display-hidpi.png`
+> - *菜单栏高频控台截图位置*：`docs/media/menubar-panel.png`

@@ -1,0 +1,65 @@
+import CoreGraphics
+import Foundation
+
+enum BrightnessControlMode: String, Equatable, Sendable {
+    case native
+    case ddc
+    case software
+
+    var badgeTitle: String {
+        switch self {
+        case .native: return "原生亮度"
+        case .ddc: return "DDC 硬件"
+        case .software: return "软件调光"
+        }
+    }
+}
+
+struct ColorProfileOption: Identifiable, Equatable, Hashable, Sendable {
+    var id: String { url.path }
+    let name: String
+    let url: URL
+    let isCurrent: Bool
+}
+
+struct DisplayRefreshOption: Identifiable, Equatable, Hashable, Sendable {
+    var id: String { String(format: "%.2f", refreshRate) }
+    let refreshRate: Double
+    let label: String
+}
+
+struct DisplayInfo: Identifiable, Equatable {
+    let id: CGDirectDisplayID
+    let storageKey: String
+    let name: String
+    let isBuiltIn: Bool
+    let nativePixelWidth: Int
+    let nativePixelHeight: Int
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let backingPixelWidth: Int
+    let backingPixelHeight: Int
+    let refreshRate: Double
+    let physicalSizeMM: CGSize
+    let isCurrentlyHiDPI: Bool
+    var brightnessMode: BrightnessControlMode
+    var brightness: Double
+    var supportsDDCContrast: Bool
+    var ddcContrast: Double
+    let refreshOptions: [DisplayRefreshOption]
+    let hiDPIEvaluation: HiDPIEvaluation
+    var virtualHiDPIActive: Bool
+    var activeVirtualLogicalSize: String?
+    var colorAdjustEnabled: Bool
+    var colorTemperatureKelvin: Double
+    var gammaAdjust: Double
+
+    var resolutionSummary: String {
+        let rateText = refreshRate > 0 ? String(format: " · %.0fHz", refreshRate.rounded()) : ""
+        return "\(logicalWidth) × \(logicalHeight)\(rateText)"
+    }
+
+    var nativeSummary: String {
+        "\(nativePixelWidth) × \(nativePixelHeight)"
+    }
+}

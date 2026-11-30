@@ -1,0 +1,423 @@
+import XCTest
+@testable import DeskBridgeCore
+
+final class CoreTests: XCTestCase {
+    func testMacPositionMappingsSwapAltAndWinOnBothSides() {
+        XCTAssertEqual(KeyboardMode.windows.mappings, [KeyMapping(source: 0xe2, destination: 0xe3), KeyMapping(source: 0xe3, destination: 0xe2), KeyMapping(source: 0xe6, destination: 0xe7), KeyMapping(source: 0xe7, destination: 0xe6)])
+        XCTAssertTrue(KeyboardMode.unchanged.mappings.isEmpty)
+    }
+
+    func testDeviceIdentityRequiresExternalAndCompleteIdentity() {
+        let external = device(id: "1", builtIn: false)
+        XCTAssertNotNil(external.matchingIdentity)
+        XCTAssertNil(device(id: "2", builtIn: true).matchingIdentity)
+        XCTAssertNil(device(id: "3", builtIn: nil).matchingIdentity)
+        XCTAssertTrue(external.matchingIdentity!.isUnique(in: [external]))
+        XCTAssertFalse(external.matchingIdentity!.isUnique(in: [external, device(id: "2", builtIn: true)]))
+    }
+
+    func testRestoreOnlyWhenOwnedValueStillPresent() {
+        let original = [KeyMapping(source: 1, destination: 2)], applied = [KeyMapping(source: 1, destination: 3)]
+        XCTAssertEqual(RestoreDecision.decide(current: applied, applied: applied, original: original), .restore)
+        XCTAssertEqual(RestoreDecision.decide(current: original, applied: applied, original: original), .alreadyRestored)
+        XCTAssertEqual(RestoreDecision.decide(current: [], applied: applied, original: original), .conflict)
+    }
+
+    func testConfigurationRoundTripAndFutureVersionRejection() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ConfigurationStore(url: directory.appendingPathComponent("configuration.json"))
+        var value = Configuration()
+        value.preferredMode = .windows
+        value.selectedDevice = DeviceIdentity(vendorID: 1, productID: 2, locationID: 3)
+        value.themePreference = .classic
+        value.displayPreferences["10-20-0"] = DisplayPreference(softwareBrightness: 0.8, colorTemperatureKelvin: 5000, gammaAdjust: 1.0, colorAdjustEnabled: true, hiDPIEnabled: true, preferredHiDPIWidth: 1920, preferredHiDPIHeight: 1080)
+        value.mouseScroll = MouseScrollPreference(enabled: true, reverseVertical: true, reverseHorizontal: true, smoothScrolling: true, stepSize: 40, smoothDurationMs: 250, speedMultiplier: 1.5, shiftHorizontalScroll: true, excludedBundleIDs: ["com.apple.Terminal"])
+        value.update = UpdatePreference(repository: "Altair-Codes/DeskBridge", autoCheckOnLaunch: false, skippedVersion: "v1.0.1")
+        try store.save(value)
+        XCTAssertEqual(try store.load(), value)
+        try Data("{\"schemaVersion\":999}".utf8).write(to: store.url)
+        XCTAssertThrowsError(try store.load())
+        XCTAssertEqual(try String(contentsOf: store.url, encoding: .utf8), "{\"schemaVersion\":999}")
+    }
+
+    private func device(id: String, builtIn: Bool?) -> KeyboardDevice {
+        KeyboardDevice(id: id, name: "Keyboard", vendorID: 1, productID: 2, locationID: 3, transport: "USB", builtIn: builtIn)
+    }
+}
+
+private final class TestBackend: DeviceMappingBackend {
+    var mappings: [KeyMapping] = []
+    var writes = 0
+    func read(device: DeviceIdentity) throws -> [KeyMapping] { mappings }
+    func write(device: DeviceIdentity, mappings: [KeyMapping]) throws { self.mappings = mappings; writes += 1 }
+}
+
+private final class TestJournal: MappingJournalStore {
+    var value: MappingJournal?
+    var failSave = false
+    func load() throws -> MappingJournal? { value }
+    func save(_ journal: MappingJournal) throws {
+        if failSave { throw CocoaError(.fileWriteUnknown) }
+        value = journal
+    }
+    func remove() throws { value = nil }
+}
+
+extension CoreTests {
+    func testTransactionPreservesUnrelatedMappingsAndRestores() throws {
+        let backend = TestBackend(), journal = TestJournal(), identity = DeviceIdentity(vendorID: 1, productID: 2, locationID: 3)
+        let existing = KeyMapping(source: 4, destination: 5)
+        backend.mappings = [existing]
+        let transaction = MappingTransaction(backend: backend, journal: journal)
+        try transaction.apply(device: identity, mappings: KeyboardMode.windows.mappings)
+        XCTAssertEqual(backend.mappings.count, 5)
+        XCTAssertNotNil(journal.value)
+        try transaction.restore()
+        XCTAssertEqual(backend.mappings, [existing])
+        XCTAssertNil(journal.value)
+    }
+
+    func testTransactionRefusesConflictsAndDoesNotOverwriteExternalChange() throws {
+        let backend = TestBackend(), journal = TestJournal(), identity = DeviceIdentity(vendorID: 1, productID: 2, locationID: 3)
+        let transaction = MappingTransaction(backend: backend, journal: journal)
+        backend.mappings = [KeyMapping(source: 0xe2, destination: 4)]
+        XCTAssertThrowsError(try transaction.apply(device: identity, mappings: KeyboardMode.windows.mappings))
+        XCTAssertEqual(backend.writes, 0)
+        backend.mappings = []
+        try transaction.apply(device: identity, mappings: KeyboardMode.windows.mappings)
+        backend.mappings = [KeyMapping(source: 4, destination: 5)]
+        XCTAssertThrowsError(try transaction.restore())
+        XCTAssertEqual(backend.writes, 1)
+        XCTAssertNotNil(journal.value)
+    }
+
+    func testTransactionNeverWritesWithoutDurableJournal() {
+        let backend = TestBackend(), journal = TestJournal(), identity = DeviceIdentity(vendorID: 1, productID: 2, locationID: 3)
+        journal.failSave = true
+        XCTAssertThrowsError(try MappingTransaction(backend: backend, journal: journal).apply(device: identity, mappings: KeyboardMode.windows.mappings))
+        XCTAssertEqual(backend.writes, 0)
+    }
+
+    func testJournalPersistsAcrossStoreInstances() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("mapping-journal.json")
+        let saved = MappingJournal(device: DeviceIdentity(vendorID: 1, productID: 2, locationID: 3), original: [], applied: KeyboardMode.windows.mappings)
+        try FileMappingJournalStore(url: url).save(saved)
+        let recovered = FileMappingJournalStore(url: url)
+        XCTAssertEqual(try recovered.load(), saved)
+        try recovered.remove()
+        XCTAssertNil(try recovered.load())
+    }
+}
+
+extension CoreTests {
+    func testConfigurationV1AndV2MigrateToV3PreservingSettings() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("configuration.json")
+
+        let v1JSON = """
+        {
+          "schemaVersion": 1,
+          "onboardingComplete": true,
+          "preferredMode": "windows",
+          "selectedDevice": { "vendorID": 100, "productID": 200, "locationID": 300 }
+        }
+        """
+        try Data(v1JSON.utf8).write(to: url)
+        let fromV1 = try ConfigurationStore(url: url).load()
+        XCTAssertEqual(fromV1.schemaVersion, 3)
+        XCTAssertTrue(fromV1.onboardingComplete)
+        XCTAssertEqual(fromV1.preferredMode, .windows)
+        XCTAssertEqual(fromV1.selectedDevice, DeviceIdentity(vendorID: 100, productID: 200, locationID: 300))
+        XCTAssertFalse(fromV1.mouseScroll.enabled)
+        XCTAssertEqual(fromV1.update.repository, "Altair-Codes/DeskBridge")
+
+        let v2JSON = """
+        {
+          "schemaVersion": 2,
+          "onboardingComplete": true,
+          "preferredMode": "unchanged",
+          "themePreference": "classic",
+          "displayPreferences": {
+            "1-2-0": { "colorAdjustEnabled": true, "colorTemperatureKelvin": 4800, "gammaAdjust": 1.0, "hiDPIEnabled": false, "softwareBrightness": 0.9 }
+          }
+        }
+        """
+        try Data(v2JSON.utf8).write(to: url)
+        let fromV2 = try ConfigurationStore(url: url).load()
+        XCTAssertEqual(fromV2.schemaVersion, 3)
+        XCTAssertEqual(fromV2.themePreference, .classic)
+        XCTAssertEqual(fromV2.displayPreferences["1-2-0"]?.colorTemperatureKelvin, 4800)
+    }
+
+    func testAlreadyActiveNativeHiDPIDoesNotRequestVirtualDisplay() {
+        let current = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
+        let eval = HiDPICalculator.evaluate(
+            nativePixelWidth: 5120,
+            nativePixelHeight: 2880,
+            currentMode: current,
+            availableModes: [
+                current,
+                DisplayModeDescriptor(logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60)
+            ],
+            isBuiltIn: false
+        )
+        XCTAssertEqual(eval.status, .alreadyActive)
+        XCTAssertFalse(eval.needsVirtualDisplay)
+        XCTAssertTrue(eval.presets.allSatisfy { $0.strategy == .nativeMode })
+    }
+
+    func testNativeAvailableHiDPIUsesNativeStrategyWithoutVirtualDisplay() {
+        let current = DisplayModeDescriptor(logicalWidth: 3840, logicalHeight: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60)
+        let hidpi1080 = DisplayModeDescriptor(logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60)
+        let eval = HiDPICalculator.evaluate(
+            nativePixelWidth: 3840,
+            nativePixelHeight: 2160,
+            currentMode: current,
+            availableModes: [current, hidpi1080],
+            isBuiltIn: false
+        )
+        XCTAssertEqual(eval.status, .nativeAvailable)
+        XCTAssertFalse(eval.needsVirtualDisplay)
+        XCTAssertEqual(eval.presets.first?.logicalWidth, 1920)
+        XCTAssertEqual(eval.presets.first?.strategy, .nativeMode)
+    }
+
+    func testHiDPICalculatorGeneratesPresetsFor1080p2KAndUltrawide() {
+        let m1080 = DisplayModeDescriptor(logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60)
+        let eval1080 = HiDPICalculator.evaluate(nativePixelWidth: 1920, nativePixelHeight: 1080, currentMode: m1080, availableModes: [m1080], isBuiltIn: false)
+        XCTAssertEqual(eval1080.status, .unsupported)
+        XCTAssertTrue(eval1080.needsVirtualDisplay)
+        XCTAssertEqual(eval1080.presets.map(\.logicalWidth), [1920, 1600, 1440, 1280])
+
+        let m2K = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 144)
+        let eval2K = HiDPICalculator.evaluate(nativePixelWidth: 2560, nativePixelHeight: 1440, currentMode: m2K, availableModes: [m2K], isBuiltIn: false)
+        XCTAssertEqual(eval2K.status, .unsupported)
+        XCTAssertTrue(eval2K.needsVirtualDisplay)
+        XCTAssertEqual(eval2K.presets.map(\.logicalWidth), [2560, 2048, 1920, 1600])
+
+        let mUW = DisplayModeDescriptor(logicalWidth: 3440, logicalHeight: 1440, pixelWidth: 3440, pixelHeight: 1440, refreshRate: 100)
+        let evalUW = HiDPICalculator.evaluate(nativePixelWidth: 3440, nativePixelHeight: 1440, currentMode: mUW, availableModes: [mUW], isBuiltIn: false)
+        XCTAssertEqual(evalUW.status, .unsupported)
+        XCTAssertTrue(evalUW.needsVirtualDisplay)
+        XCTAssertTrue(evalUW.presets.contains(where: { $0.logicalWidth == 3440 && $0.logicalHeight == 1440 }))
+    }
+
+    func testHiDPICalculatorClampsMaxFramebufferBounds() {
+        let mSuperUW = DisplayModeDescriptor(logicalWidth: 5120, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 1440, refreshRate: 120)
+        let eval = HiDPICalculator.evaluate(nativePixelWidth: 5120, nativePixelHeight: 1440, currentMode: mSuperUW, availableModes: [mSuperUW], isBuiltIn: false)
+        XCTAssertTrue(eval.presets.allSatisfy { $0.backingWidth <= 7680 && $0.backingHeight <= 4320 })
+        XCTAssertFalse(eval.presets.isEmpty)
+    }
+
+    func testColorTemperatureNeutralAndDirectionalGain() {
+        let neutral = ColorTemperatureMath.rgbGain(forKelvin: 6500)
+        XCTAssertEqual(neutral, RGBGain(red: 1.0, green: 1.0, blue: 1.0))
+
+        let warm = ColorTemperatureMath.rgbGain(forKelvin: 3500)
+        XCTAssertGreaterThan(warm.red, warm.blue)
+
+        let cool = ColorTemperatureMath.rgbGain(forKelvin: 8500)
+        XCTAssertGreaterThan(cool.blue, cool.red)
+    }
+
+    func testGammaLUTIdentityAndClamping() {
+        let identity = ColorTemperatureMath.buildGammaLUT(entries: 256, brightness: 1.0, gamma: 1.0, kelvin: 6500)
+        XCTAssertTrue(identity.isIdentity)
+        XCTAssertEqual(identity.red.count, 256)
+
+        let dimmed = ColorTemperatureMath.buildGammaLUT(entries: 256, brightness: 0.0, gamma: 2.5, kelvin: 3000)
+        XCTAssertFalse(dimmed.isIdentity)
+        XCTAssertTrue(dimmed.red.allSatisfy { $0 >= 0.0 && $0 <= 1.0 })
+        XCTAssertGreaterThanOrEqual(Double(dimmed.red.last ?? 0), 0.14)
+    }
+}
+
+// MARK: - 鼠标滚动引擎、热更新与高频压测
+extension CoreTests {
+    func testMouseScrollEngineRespectsTrackpadMouseInversionShiftAndExclusions() {
+        let pref = MouseScrollPreference(
+            enabled: true,
+            reverseVertical: true,
+            reverseHorizontal: false,
+            smoothScrolling: false,
+            speedMultiplier: 1.5,
+            shiftHorizontalScroll: true,
+            excludedBundleIDs: ["com.apple.Terminal"]
+        )
+
+        // 触控板连续手势必须原样放行
+        let trackpad = MouseScrollInput(deltaY: -5, deltaX: 0, isContinuous: true, isShiftPressed: false, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(MouseScrollEngine.decide(input: trackpad, preference: pref), .passthrough)
+
+        // 外接鼠标垂直方向翻转
+        let mouse = MouseScrollInput(deltaY: 2, deltaX: 0, isContinuous: false, isShiftPressed: false, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(MouseScrollEngine.decide(input: mouse, preference: pref), .direct(deltaX: 0, deltaY: -3))
+
+        // 按住 Shift 垂直滚轮转为水平滚动
+        let shiftMouse = MouseScrollInput(deltaY: 2, deltaX: 0, isContinuous: false, isShiftPressed: true, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(MouseScrollEngine.decide(input: shiftMouse, preference: pref), .direct(deltaX: -3, deltaY: 0))
+
+        // 例外应用（不区分大小写）原样放行
+        let excluded = MouseScrollInput(deltaY: 2, deltaX: 0, isContinuous: false, isShiftPressed: false, frontmostBundleID: "com.apple.terminal")
+        XCTAssertEqual(MouseScrollEngine.decide(input: excluded, preference: pref), .passthrough)
+    }
+
+    func testSmoothScrollStateAccumulatesCancelsOppositeAndConverges() {
+        var state = SmoothScrollState()
+        state.addImpulse(dx: 0, dy: 40)
+        state.addImpulse(dx: 0, dy: 40)
+        XCTAssertEqual(state.remainingY, 80)
+
+        // 反向滚动时立刻清零旧动量
+        state.addImpulse(dx: 0, dy: -20)
+        XCTAssertEqual(state.remainingY, -20)
+
+        var total = 0.0
+        var finished = false
+        for _ in 0..<200 {
+            let step = state.step(dt: 0.008, durationMs: 220)
+            total += step.dy
+            if step.isFinished {
+                finished = true
+                break
+            }
+        }
+        XCTAssertTrue(finished)
+        XCTAssertTrue(state.isIdle)
+        XCTAssertEqual(total, -20, accuracy: 0.001)
+    }
+
+    func testSemanticVersionAndReleaseAssetEvaluation() {
+        XCTAssertLessThan(SemanticVersion(parsing: "v1.0.0")!, SemanticVersion(parsing: "1.0.1")!)
+        XCTAssertLessThan(SemanticVersion(parsing: "1.2.0-beta.1")!, SemanticVersion(parsing: "1.2.0")!)
+
+        let payload = GitHubReleasePayload(
+            tagName: "v1.1.0",
+            name: "DeskBridge v1.1.0",
+            body: "Add smooth mouse scroll",
+            htmlURL: URL(string: "https://github.com/Altair-Codes/DeskBridge/releases/tag/v1.1.0")!,
+            publishedAt: "2026-11-30T10:00:00Z",
+            draft: false,
+            prerelease: false,
+            assets: [
+                GitHubReleaseAsset(name: "source-extra.zip", browserDownloadURL: URL(string: "https://example.com/extra.zip")!, size: 100),
+                GitHubReleaseAsset(name: "DeskBridge-v1.1.0.zip", browserDownloadURL: URL(string: "https://example.com/DeskBridge-v1.1.0.zip")!, size: 2048),
+                GitHubReleaseAsset(name: "DeskBridge-v1.1.0.zip.sha256", browserDownloadURL: URL(string: "https://example.com/DeskBridge-v1.1.0.zip.sha256")!, size: 90)
+            ]
+        )
+
+        let result = AppUpdateCore.evaluate(currentVersionString: "1.0.0", release: payload)
+        guard case .updateAvailable(let info) = result else {
+            return XCTFail("Expected updateAvailable")
+        }
+        XCTAssertEqual(info.zipAsset.name, "DeskBridge-v1.1.0.zip")
+        XCTAssertEqual(info.sha256Asset?.name, "DeskBridge-v1.1.0.zip.sha256")
+        XCTAssertEqual(
+            AppUpdateCore.parseSHA256Checksum(from: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  DeskBridge-v1.1.0.zip\n"),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+    }
+
+    // MARK: - 高频压力测试
+
+    func testStressMouseScroll50kEventsAndSmoothConvergence() {
+        let pref = MouseScrollPreference(
+            enabled: true,
+            reverseVertical: true,
+            reverseHorizontal: true,
+            smoothScrolling: true,
+            stepSize: 48,
+            smoothDurationMs: 240,
+            speedMultiplier: 2.0,
+            shiftHorizontalScroll: true,
+            excludedBundleIDs: ["com.apple.Terminal"]
+        )
+        var smooth = SmoothScrollState()
+        let start = CFAbsoluteTimeGetCurrent()
+
+        for i in 0..<50_000 {
+            let isTrackpad = (i % 7 == 0)
+            let isExcluded = (i % 13 == 0)
+            let isOpposite = (i % 19 == 0)
+            let input = MouseScrollInput(
+                deltaY: isOpposite ? -3.0 : 2.0,
+                deltaX: (i % 11 == 0) ? 1.0 : 0.0,
+                isContinuous: isTrackpad,
+                isShiftPressed: (i % 5 == 0),
+                frontmostBundleID: isExcluded ? "com.apple.Terminal" : "com.apple.Safari"
+            )
+            if case .smoothImpulse(let dx, let dy) = MouseScrollEngine.decide(input: input, preference: pref) {
+                smooth.addImpulse(dx: dx, dy: dy)
+                let step = smooth.step(dt: 0.008, durationMs: pref.smoothDurationMs)
+                XCTAssertTrue(step.dx.isFinite && step.dy.isFinite)
+                XCTAssertLessThanOrEqual(abs(smooth.remainingX), 1800.0)
+                XCTAssertLessThanOrEqual(abs(smooth.remainingY), 1800.0)
+            }
+        }
+
+        // 收敛阶段必须干净归零
+        var settled = false
+        for _ in 0..<300 {
+            let step = smooth.step(dt: 0.008, durationMs: pref.smoothDurationMs)
+            XCTAssertTrue(step.dx.isFinite && step.dy.isFinite)
+            if step.isFinished {
+                settled = true
+                break
+            }
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertTrue(settled)
+        XCTAssertTrue(smooth.isIdle)
+        XCTAssertLessThan(elapsed, 0.5)
+    }
+
+    func testStressHiDPIAndColorLUTBatchGeneration() {
+        let start = CFAbsoluteTimeGetCurrent()
+        let resolutions = [(1920, 1080), (2560, 1440), (3440, 1440), (5120, 1440), (3840, 2160)]
+        for i in 0..<1_000 {
+            let res = resolutions[i % resolutions.count]
+            let mode = DisplayModeDescriptor(logicalWidth: res.0, logicalHeight: res.1, pixelWidth: res.0, pixelHeight: res.1, refreshRate: 120)
+            let eval = HiDPICalculator.evaluate(nativePixelWidth: res.0, nativePixelHeight: res.1, currentMode: mode, availableModes: [mode], isBuiltIn: false)
+            XCTAssertTrue(eval.presets.allSatisfy { $0.backingWidth <= 7680 && $0.backingHeight <= 4320 })
+
+            let kelvin = 2700.0 + Double((i * 73) % 6300)
+            let lut = ColorTemperatureMath.buildGammaLUT(entries: 256, brightness: 0.5, gamma: 1.15, kelvin: kelvin)
+            XCTAssertEqual(lut.red.count, 256)
+            XCTAssertTrue(lut.red.allSatisfy { $0 >= 0 && $0 <= 1 })
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertLessThan(elapsed, 0.5)
+    }
+
+    func testStressSemanticVersionAndReleaseMatching() {
+        let start = CFAbsoluteTimeGetCurrent()
+        let payload = GitHubReleasePayload(
+            tagName: "v2.4.1",
+            name: "v2.4.1",
+            body: "Release",
+            htmlURL: URL(string: "https://github.com/Altair-Codes/DeskBridge/releases/tag/v2.4.1")!,
+            publishedAt: nil,
+            draft: false,
+            prerelease: false,
+            assets: [
+                GitHubReleaseAsset(name: "DeskBridge-v2.4.1.zip", browserDownloadURL: URL(string: "https://example.com/app.zip")!, size: 123)
+            ]
+        )
+        for i in 0..<5_000 {
+            let ver = "1.\(i % 10).\(i % 20)"
+            let res = AppUpdateCore.evaluate(currentVersionString: ver, release: payload)
+            if case .updateAvailable(let info) = res {
+                XCTAssertEqual(info.version, SemanticVersion(major: 2, minor: 4, patch: 1))
+            } else {
+                XCTFail("Expected updateAvailable for \(ver)")
+            }
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertLessThan(elapsed, 0.5)
+    }
+}

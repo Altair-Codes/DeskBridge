@@ -1,0 +1,260 @@
+import Foundation
+
+public enum KeyboardMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case windows, mac, unchanged
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .windows: return "Mac 键位布局"
+        case .mac: return "Mac 原生"
+        case .unchanged: return "完全原样"
+        }
+    }
+    // USB HID keyboard usages, represented independently of platform key codes.
+    public var mappings: [KeyMapping] {
+        switch self {
+        case .windows:
+            return [
+                KeyMapping(source: 0xe2, destination: 0xe3),
+                KeyMapping(source: 0xe3, destination: 0xe2),
+                KeyMapping(source: 0xe6, destination: 0xe7),
+                KeyMapping(source: 0xe7, destination: 0xe6)
+            ]
+        case .mac, .unchanged:
+            return []
+        }
+    }
+}
+
+public struct KeyMapping: Codable, Equatable, Hashable, Sendable {
+    public let source: UInt64
+    public let destination: UInt64
+    public init(source: UInt64, destination: UInt64) {
+        self.source = source
+        self.destination = destination
+    }
+}
+
+public struct KeyboardDevice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let vendorID: Int?
+    public let productID: Int?
+    public let locationID: Int?
+    public let transport: String
+    public let builtIn: Bool?
+
+    public init(id: String, name: String, vendorID: Int?, productID: Int?, locationID: Int?, transport: String, builtIn: Bool?) {
+        self.id = id
+        self.name = name
+        self.vendorID = vendorID
+        self.productID = productID
+        self.locationID = locationID
+        self.transport = transport
+        self.builtIn = builtIn
+    }
+
+    public var matchingIdentity: DeviceIdentity? {
+        guard builtIn == false || (builtIn == nil && transport.localizedCaseInsensitiveContains("bluetooth")),
+              let vendorID, vendorID > 0,
+              let productID, productID > 0,
+              let locationID, locationID > 0 else {
+            return nil
+        }
+        return DeviceIdentity(vendorID: vendorID, productID: productID, locationID: locationID)
+    }
+}
+
+public struct DeviceIdentity: Codable, Equatable, Hashable, Sendable {
+    public let vendorID: Int
+    public let productID: Int
+    public let locationID: Int
+
+    public init(vendorID: Int, productID: Int, locationID: Int) {
+        self.vendorID = vendorID
+        self.productID = productID
+        self.locationID = locationID
+    }
+
+    public func isUnique(in devices: [KeyboardDevice]) -> Bool {
+        // Include internal and unknown devices in collision detection.
+        devices.filter { $0.vendorID == vendorID && $0.productID == productID && $0.locationID == locationID }.count == 1
+    }
+}
+
+public enum ThemePreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto
+    case liquidGlass
+    case classic
+
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .auto: return "跟随系统版本"
+        case .liquidGlass: return "液态玻璃（macOS 26+）"
+        case .classic: return "经典无毛玻璃"
+        }
+    }
+}
+
+public struct DisplayPreference: Codable, Equatable, Sendable {
+    public var softwareBrightness: Double
+    public var colorTemperatureKelvin: Double
+    public var gammaAdjust: Double
+    public var colorAdjustEnabled: Bool
+    public var hiDPIEnabled: Bool
+    public var preferredHiDPIWidth: Int?
+    public var preferredHiDPIHeight: Int?
+
+    public init(
+        softwareBrightness: Double = 1.0,
+        colorTemperatureKelvin: Double = 6500,
+        gammaAdjust: Double = 1.0,
+        colorAdjustEnabled: Bool = false,
+        hiDPIEnabled: Bool = false,
+        preferredHiDPIWidth: Int? = nil,
+        preferredHiDPIHeight: Int? = nil
+    ) {
+        self.softwareBrightness = softwareBrightness
+        self.colorTemperatureKelvin = colorTemperatureKelvin
+        self.gammaAdjust = gammaAdjust
+        self.colorAdjustEnabled = colorAdjustEnabled
+        self.hiDPIEnabled = hiDPIEnabled
+        self.preferredHiDPIWidth = preferredHiDPIWidth
+        self.preferredHiDPIHeight = preferredHiDPIHeight
+    }
+}
+
+public struct MouseScrollPreference: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var reverseVertical: Bool
+    public var reverseHorizontal: Bool
+    public var smoothScrolling: Bool
+    public var stepSize: Double
+    public var smoothDurationMs: Double
+    public var speedMultiplier: Double
+    public var shiftHorizontalScroll: Bool
+    public var excludedBundleIDs: [String]
+
+    public init(
+        enabled: Bool = false,
+        reverseVertical: Bool = true,
+        reverseHorizontal: Bool = false,
+        smoothScrolling: Bool = true,
+        stepSize: Double = 32.0,
+        smoothDurationMs: Double = 220.0,
+        speedMultiplier: Double = 1.0,
+        shiftHorizontalScroll: Bool = true,
+        excludedBundleIDs: [String] = []
+    ) {
+        self.enabled = enabled
+        self.reverseVertical = reverseVertical
+        self.reverseHorizontal = reverseHorizontal
+        self.smoothScrolling = smoothScrolling
+        self.stepSize = stepSize
+        self.smoothDurationMs = smoothDurationMs
+        self.speedMultiplier = speedMultiplier
+        self.shiftHorizontalScroll = shiftHorizontalScroll
+        self.excludedBundleIDs = excludedBundleIDs
+    }
+}
+
+public struct UpdatePreference: Codable, Equatable, Sendable {
+    public var repository: String
+    public var autoCheckOnLaunch: Bool
+    public var skippedVersion: String?
+
+    public init(
+        repository: String = "Altair-Codes/DeskBridge",
+        autoCheckOnLaunch: Bool = true,
+        skippedVersion: String? = nil
+    ) {
+        self.repository = repository
+        self.autoCheckOnLaunch = autoCheckOnLaunch
+        self.skippedVersion = skippedVersion
+    }
+}
+
+public struct Configuration: Codable, Equatable, Sendable {
+    public static let currentVersion = 3
+    public var schemaVersion: Int = currentVersion
+    public var selectedDevice: DeviceIdentity?
+    public var preferredMode: KeyboardMode = .unchanged
+    public var onboardingComplete: Bool = false
+    public var themePreference: ThemePreference = .auto
+    public var displayPreferences: [String: DisplayPreference] = [:]
+    public var mouseScroll: MouseScrollPreference = MouseScrollPreference()
+    public var update: UpdatePreference = UpdatePreference()
+
+    public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case selectedDevice
+        case preferredMode
+        case onboardingComplete
+        case themePreference
+        case displayPreferences
+        case mouseScroll
+        case update
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        guard (1...Self.currentVersion).contains(rawVersion) else {
+            throw ConfigurationError.unsupportedVersion(rawVersion)
+        }
+        schemaVersion = Self.currentVersion
+        selectedDevice = try container.decodeIfPresent(DeviceIdentity.self, forKey: .selectedDevice)
+        preferredMode = try container.decodeIfPresent(KeyboardMode.self, forKey: .preferredMode) ?? .unchanged
+        onboardingComplete = try container.decodeIfPresent(Bool.self, forKey: .onboardingComplete) ?? false
+        themePreference = try container.decodeIfPresent(ThemePreference.self, forKey: .themePreference) ?? .auto
+        displayPreferences = try container.decodeIfPresent([String: DisplayPreference].self, forKey: .displayPreferences) ?? [:]
+        mouseScroll = try container.decodeIfPresent(MouseScrollPreference.self, forKey: .mouseScroll) ?? MouseScrollPreference()
+        update = try container.decodeIfPresent(UpdatePreference.self, forKey: .update) ?? UpdatePreference()
+    }
+}
+
+public enum ConfigurationError: LocalizedError, Sendable {
+    case unsupportedVersion(Int)
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedVersion(let version): return "不支持的配置版本：\(version)"
+        }
+    }
+}
+
+public struct ConfigurationStore: Sendable {
+    public let url: URL
+    public init(url: URL) { self.url = url }
+
+    public func load() throws -> Configuration {
+        guard FileManager.default.fileExists(atPath: url.path) else { return Configuration() }
+        let data = try Data(contentsOf: url)
+        let version = try JSONDecoder().decode(Version.self, from: data).schemaVersion
+        guard (1...Configuration.currentVersion).contains(version) else {
+            throw ConfigurationError.unsupportedVersion(version)
+        }
+        return try JSONDecoder().decode(Configuration.self, from: data)
+    }
+
+    public func save(_ configuration: Configuration) throws {
+        var normalized = configuration
+        normalized.schemaVersion = Configuration.currentVersion
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(normalized).write(to: url, options: .atomic)
+    }
+
+    private struct Version: Decodable { let schemaVersion: Int }
+}
+
+public enum RestoreDecision: Equatable, Sendable {
+    case restore, alreadyRestored, conflict
+    public static func decide(current: [KeyMapping], applied: [KeyMapping], original: [KeyMapping]) -> RestoreDecision {
+        if current == original { return .alreadyRestored }
+        return current == applied ? .restore : .conflict
+    }
+}
