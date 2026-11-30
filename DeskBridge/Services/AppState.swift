@@ -591,11 +591,6 @@ final class AppState {
 
     // MARK: - 软件热更新（GitHub Releases）
 
-    func updateRepository(_ repo: String) {
-        configuration.update.repository = repo
-        saveConfiguration()
-    }
-
     func setAutoCheckUpdate(_ enabled: Bool) {
         configuration.update.autoCheckOnLaunch = enabled
         saveConfiguration()
@@ -611,7 +606,7 @@ final class AppState {
 
         do {
             let result = try await updater.checkForUpdates(
-                repository: configuration.update.repository,
+                repository: UpdatePreference.defaultRepository,
                 currentVersion: currentAppVersion
             )
             switch result {

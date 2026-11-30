@@ -55,7 +55,7 @@ struct OverviewSectionView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(display.name)
                                     .font(.subheadline.weight(.medium))
-                                Text(display.resolutionSummary)
+                                Text("\(display.roleBadgeTitle) · \(display.resolutionSummary)")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

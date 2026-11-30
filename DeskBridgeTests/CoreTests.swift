@@ -154,6 +154,29 @@ extension CoreTests {
         XCTAssertEqual(fromV2.displayPreferences["1-2-0"]?.colorTemperatureKelvin, 4800)
     }
 
+    func testLegacyUpdateRepositoryNormalizesToDefault() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("configuration.json")
+
+        let legacyRepoJSON = """
+        {
+          "schemaVersion": 3,
+          "update": {
+            "repository": "GarySongH/DeskBridge",
+            "autoCheckOnLaunch": false,
+            "skippedVersion": "v1.0.1"
+          }
+        }
+        """
+        try Data(legacyRepoJSON.utf8).write(to: url)
+        let loaded = try ConfigurationStore(url: url).load()
+        XCTAssertEqual(loaded.update.repository, "Altair-Codes/DeskBridge")
+        XCTAssertFalse(loaded.update.autoCheckOnLaunch)
+        XCTAssertEqual(loaded.update.skippedVersion, "v1.0.1")
+    }
+
     func testAlreadyActiveNativeHiDPIDoesNotRequestVirtualDisplay() {
         let current = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
         let eval = HiDPICalculator.evaluate(
@@ -419,5 +442,37 @@ extension CoreTests {
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         XCTAssertLessThan(elapsed, 0.5)
+    }
+
+    func testDisplayRoleClassifierAndLocalizedNames() {
+        // 单屏场景始终为主屏
+        XCTAssertEqual(DisplayRoleClassifier.classify(isMain: true, isPhysicallyMirrored: false, totalPhysicalDisplayCount: 1), .main)
+        XCTAssertEqual(DisplayRoleClassifier.classify(isMain: false, isPhysicallyMirrored: true, totalPhysicalDisplayCount: 1), .main)
+
+        // 双屏：外接为主屏 + 内屏为扩展屏
+        let externalMain = DisplayRoleClassifier.classify(isMain: true, isPhysicallyMirrored: false, totalPhysicalDisplayCount: 2)
+        let builtInExtended = DisplayRoleClassifier.classify(isMain: false, isPhysicallyMirrored: false, totalPhysicalDisplayCount: 2)
+        XCTAssertEqual(externalMain, .main)
+        XCTAssertEqual(builtInExtended, .extended)
+        XCTAssertEqual(DisplayRoleClassifier.badgeTitle(isBuiltIn: false, role: externalMain), "外接 · 主屏")
+        XCTAssertEqual(DisplayRoleClassifier.badgeTitle(isBuiltIn: true, role: builtInExtended), "内屏 · 扩展屏")
+
+        // 双屏：内屏为主屏 + 外接为扩展屏
+        let builtInMain = DisplayRoleClassifier.classify(isMain: true, isPhysicallyMirrored: false, totalPhysicalDisplayCount: 2)
+        let externalExtended = DisplayRoleClassifier.classify(isMain: false, isPhysicallyMirrored: false, totalPhysicalDisplayCount: 2)
+        XCTAssertEqual(DisplayRoleClassifier.badgeTitle(isBuiltIn: true, role: builtInMain), "内屏 · 主屏")
+        XCTAssertEqual(DisplayRoleClassifier.badgeTitle(isBuiltIn: false, role: externalExtended), "外接 · 扩展屏")
+
+        // 物理镜像屏
+        let mirrored = DisplayRoleClassifier.classify(isMain: false, isPhysicallyMirrored: true, totalPhysicalDisplayCount: 2)
+        XCTAssertEqual(mirrored, .mirrored)
+        XCTAssertEqual(DisplayRoleClassifier.badgeTitle(isBuiltIn: false, role: mirrored), "外接 · 镜像屏")
+
+        // 名称本地化
+        XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: "Built-in Retina Display", isBuiltIn: true, displayID: 1), "内建视网膜显示屏")
+        XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: "Color LCD", isBuiltIn: true, displayID: 1), "内建显示屏")
+        XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: nil, isBuiltIn: true, displayID: 1), "内建显示屏")
+        XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: "Redmi 27 NU", isBuiltIn: false, displayID: 3), "Redmi 27 NU")
+        XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: " ", isBuiltIn: false, displayID: 9), "外接显示器 #9")
     }
 }

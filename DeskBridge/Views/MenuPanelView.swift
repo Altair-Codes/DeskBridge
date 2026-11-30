@@ -3,13 +3,13 @@ import SwiftUI
 
 struct MenuPanelView: View {
     @Environment(AppState.self) private var state
-    @Environment(\.openWindow) private var openWindow
+    var onOpenSettings: () -> Void = {}
     @State private var confirmingWindows = false
 
     var body: some View {
         let theme = state.resolvedTheme
 
-        DeskBridgeGlassContainer(theme: theme, spacing: 10) {
+        DeskBridgeGlassContainer(theme: theme, spacing: 4) {
             VStack(alignment: .leading, spacing: 10) {
                 headerRow(theme: theme)
 
@@ -65,7 +65,7 @@ struct MenuPanelView: View {
 
     private func displayPicker(theme: ResolvedTheme) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 ForEach(state.displays) { item in
                     let isSelected = item.id == state.selectedDisplay?.id
                     DeskBridgeActionButton(
@@ -89,12 +89,19 @@ struct MenuPanelView: View {
                     Text(display.name)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Spacer()
+                    Spacer(minLength: 4)
+                    DeskBridgeStatusBadge(
+                        text: display.roleBadgeTitle,
+                        tint: display.arrangementRole == .mirrored ? .purple : (display.isBuiltIn ? .indigo : .blue),
+                        theme: theme
+                    )
+                    .fixedSize()
                     DeskBridgeStatusBadge(
                         text: display.brightnessMode.badgeTitle,
                         tint: display.brightnessMode == .software ? .orange : .green,
                         theme: theme
                     )
+                    .fixedSize()
                 }
 
                 HStack {
@@ -267,8 +274,7 @@ struct MenuPanelView: View {
     private func footerRow(theme: ResolvedTheme) -> some View {
         HStack {
             DeskBridgeActionButton("打开主控台…", systemImage: "slider.horizontal.3", theme: theme, role: .secondary) {
-                openWindow(id: "settings")
-                NSApp.activate(ignoringOtherApps: true)
+                onOpenSettings()
             }
             .controlSize(.small)
 

@@ -79,12 +79,17 @@ final class DisplayManager {
         var displays: [DisplayInfo] = []
         for displayID in physicalIDs {
             let isBuiltIn = CGDisplayIsBuiltin(displayID) != 0
+            let isMain = CGDisplayIsMain(displayID) != 0
             let vendor = CGDisplayVendorNumber(displayID)
             let model = CGDisplayModelNumber(displayID)
             let serial = CGDisplaySerialNumber(displayID)
             let storageKey = "\(vendor)-\(model)-\(serial)"
             let pref = preferences[storageKey] ?? DisplayPreference()
-            let name = screenNamesByID[displayID] ?? (isBuiltIn ? "内建显示器" : "外接显示器 #\(displayID)")
+            let name = DisplayRoleClassifier.localizedDisplayName(
+                rawName: screenNamesByID[displayID],
+                isBuiltIn: isBuiltIn,
+                displayID: displayID
+            )
 
             let allCGModes = copyAllModes(for: displayID)
             let currentCGMode = CGDisplayCopyDisplayMode(displayID)
@@ -116,6 +121,12 @@ final class DisplayManager {
             )
 
             let activeVirtual = virtualHiDPIManager.activeInfo(for: displayID)
+            let isPhysicallyMirrored = (CGDisplayIsInMirrorSet(displayID) != 0) && (activeVirtual == nil)
+            let arrangementRole = DisplayRoleClassifier.classify(
+                isMain: isMain,
+                isPhysicallyMirrored: isPhysicallyMirrored,
+                totalPhysicalDisplayCount: physicalIDs.count
+            )
             let logicalWidth = activeVirtual?.logicalWidth ?? currentDescriptor.logicalWidth
             let logicalHeight = activeVirtual?.logicalHeight ?? currentDescriptor.logicalHeight
             let backingWidth = activeVirtual.map { $0.logicalWidth * 2 } ?? currentDescriptor.pixelWidth
@@ -142,6 +153,9 @@ final class DisplayManager {
                 storageKey: storageKey,
                 name: name,
                 isBuiltIn: isBuiltIn,
+                isMain: isMain,
+                isMirrored: isPhysicallyMirrored,
+                arrangementRole: arrangementRole,
                 nativePixelWidth: nativeSize.width,
                 nativePixelHeight: nativeSize.height,
                 logicalWidth: logicalWidth,

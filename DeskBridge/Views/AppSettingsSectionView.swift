@@ -2,7 +2,6 @@ import SwiftUI
 
 struct AppSettingsSectionView: View {
     @Environment(AppState.self) private var state
-    @State private var repoDraft = ""
 
     var body: some View {
         let theme = state.resolvedTheme
@@ -14,9 +13,6 @@ struct AppSettingsSectionView: View {
                 loginCard(theme: theme)
                 memoryPrivacyCard(theme: theme)
             }
-        }
-        .onAppear {
-            repoDraft = state.configuration.update.repository
         }
     }
 
@@ -56,18 +52,6 @@ struct AppSettingsSectionView: View {
                     DeskBridgeStatusBadge(text: "当前 v\(state.currentAppVersion)", tint: .blue, theme: theme)
                 }
 
-                HStack(spacing: 8) {
-                    Text("GitHub 仓库")
-                        .font(.subheadline)
-                    TextField("owner/repo", text: $repoDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { state.updateRepository(repoDraft) }
-                    DeskBridgeActionButton("保存", theme: theme, role: .secondary) {
-                        state.updateRepository(repoDraft)
-                    }
-                    .controlSize(.small)
-                }
-
                 Toggle(
                     "启动时自动后台检查新版本",
                     isOn: Binding(
@@ -83,7 +67,6 @@ struct AppSettingsSectionView: View {
                         theme: theme,
                         role: .secondary
                     ) {
-                        state.updateRepository(repoDraft)
                         Task { await state.checkForUpdates(silentIfUpToDate: false) }
                     }
                     .disabled(state.isCheckingUpdate || state.isDownloadingUpdate)

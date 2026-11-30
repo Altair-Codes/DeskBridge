@@ -160,18 +160,33 @@ public struct MouseScrollPreference: Codable, Equatable, Sendable {
 }
 
 public struct UpdatePreference: Codable, Equatable, Sendable {
+    public static let defaultRepository = "Altair-Codes/DeskBridge"
+
     public var repository: String
     public var autoCheckOnLaunch: Bool
     public var skippedVersion: String?
 
     public init(
-        repository: String = "Altair-Codes/DeskBridge",
+        repository: String = UpdatePreference.defaultRepository,
         autoCheckOnLaunch: Bool = true,
         skippedVersion: String? = nil
     ) {
-        self.repository = repository
+        self.repository = Self.defaultRepository
         self.autoCheckOnLaunch = autoCheckOnLaunch
         self.skippedVersion = skippedVersion
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case repository
+        case autoCheckOnLaunch
+        case skippedVersion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repository = Self.defaultRepository
+        autoCheckOnLaunch = try container.decodeIfPresent(Bool.self, forKey: .autoCheckOnLaunch) ?? true
+        skippedVersion = try container.decodeIfPresent(String.self, forKey: .skippedVersion)
     }
 }
 
@@ -256,5 +271,57 @@ public enum RestoreDecision: Equatable, Sendable {
     public static func decide(current: [KeyMapping], applied: [KeyMapping], original: [KeyMapping]) -> RestoreDecision {
         if current == original { return .alreadyRestored }
         return current == applied ? .restore : .conflict
+    }
+}
+
+public enum DisplayArrangementRole: String, Equatable, Sendable {
+    case main
+    case extended
+    case mirrored
+
+    public var title: String {
+        switch self {
+        case .main: return "主屏"
+        case .extended: return "扩展屏"
+        case .mirrored: return "镜像屏"
+        }
+    }
+}
+
+public enum DisplayRoleClassifier {
+    public static func classify(
+        isMain: Bool,
+        isPhysicallyMirrored: Bool,
+        totalPhysicalDisplayCount: Int
+    ) -> DisplayArrangementRole {
+        if totalPhysicalDisplayCount <= 1 {
+            return .main
+        }
+        if isPhysicallyMirrored {
+            return .mirrored
+        }
+        return isMain ? .main : .extended
+    }
+
+    public static func badgeTitle(isBuiltIn: Bool, role: DisplayArrangementRole) -> String {
+        let hardware = isBuiltIn ? "内屏" : "外接"
+        return "\(hardware) · \(role.title)"
+    }
+
+    public static func localizedDisplayName(rawName: String?, isBuiltIn: Bool, displayID: UInt32) -> String {
+        let trimmed = rawName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isBuiltIn {
+            if trimmed.isEmpty
+                || trimmed.caseInsensitiveCompare("Built-in Display") == .orderedSame
+                || trimmed.caseInsensitiveCompare("Color LCD") == .orderedSame
+                || trimmed.caseInsensitiveCompare("Colour LCD") == .orderedSame {
+                return "内建显示屏"
+            }
+            if trimmed.caseInsensitiveCompare("Built-in Retina Display") == .orderedSame {
+                return "内建视网膜显示屏"
+            }
+            return trimmed
+        }
+        return trimmed.isEmpty ? "外接显示器 #\(displayID)" : trimmed
     }
 }

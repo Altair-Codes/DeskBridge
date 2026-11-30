@@ -33,6 +33,9 @@ struct DisplayInfo: Identifiable, Equatable {
     let storageKey: String
     let name: String
     let isBuiltIn: Bool
+    let isMain: Bool
+    let isMirrored: Bool
+    let arrangementRole: DisplayArrangementRole
     let nativePixelWidth: Int
     let nativePixelHeight: Int
     let logicalWidth: Int
@@ -61,5 +64,13 @@ struct DisplayInfo: Identifiable, Equatable {
 
     var nativeSummary: String {
         "\(nativePixelWidth) × \(nativePixelHeight)"
+    }
+
+    var hardwareTypeLabel: String {
+        isBuiltIn ? "内屏" : "外接屏"
+    }
+
+    var roleBadgeTitle: String {
+        DisplayRoleClassifier.badgeTitle(isBuiltIn: isBuiltIn, role: arrangementRole)
     }
 }

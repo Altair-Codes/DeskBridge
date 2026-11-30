@@ -6,25 +6,26 @@ struct DisplaySectionView: View {
     var body: some View {
         let theme = state.resolvedTheme
 
-        DeskBridgeGlassContainer(theme: theme, spacing: 14) {
-            VStack(alignment: .leading, spacing: 14) {
-                if let msg = state.displayMessage {
-                    DeskBridgeCard(theme: theme) {
-                        Label(msg, systemImage: "info.circle")
-                            .foregroundStyle(.orange)
-                    }
-                }
+        VStack(alignment: .leading, spacing: 14) {
+            if state.displays.count > 1 {
+                displaySelectorRow(theme: theme)
+            }
 
-                if state.displays.isEmpty {
-                    DeskBridgeCard(theme: theme) {
-                        Text("未检测到在线显示器")
-                            .foregroundStyle(.secondary)
+            DeskBridgeGlassContainer(theme: theme, spacing: 4) {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let msg = state.displayMessage {
+                        DeskBridgeCard(theme: theme) {
+                            Label(msg, systemImage: "info.circle")
+                                .foregroundStyle(.orange)
+                        }
                     }
-                } else {
-                    if state.displays.count > 1 {
-                        displaySelectorRow(theme: theme)
-                    }
-                    if let display = state.selectedDisplay {
+
+                    if state.displays.isEmpty {
+                        DeskBridgeCard(theme: theme) {
+                            Text("未检测到在线显示器")
+                                .foregroundStyle(.secondary)
+                        }
+                    } else if let display = state.selectedDisplay {
                         displaySpecCard(display: display, theme: theme)
                         brightnessAndRefreshCard(display: display, theme: theme)
                         hiDPICard(display: display, theme: theme)
@@ -36,11 +37,11 @@ struct DisplaySectionView: View {
     }
 
     private func displaySelectorRow(theme: ResolvedTheme) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 12) {
             ForEach(state.displays) { item in
                 let isSelected = item.id == state.selectedDisplay?.id
                 DeskBridgeActionButton(
-                    item.name,
+                    "\(item.name)（\(item.isBuiltIn ? "内屏" : "外接") · \(item.arrangementRole.title)）",
                     systemImage: item.isBuiltIn ? "laptopcomputer" : "display",
                     theme: theme,
                     role: isSelected ? .primary : .secondary
@@ -60,8 +61,8 @@ struct DisplaySectionView: View {
                         .font(.headline)
                     Spacer()
                     DeskBridgeStatusBadge(
-                        text: display.isBuiltIn ? "内建屏幕" : "外接屏幕",
-                        tint: display.isBuiltIn ? .secondary : .blue,
+                        text: display.roleBadgeTitle,
+                        tint: display.arrangementRole == .mirrored ? .purple : (display.isBuiltIn ? .indigo : .blue),
                         theme: theme
                     )
                     DeskBridgeStatusBadge(
@@ -72,6 +73,7 @@ struct DisplaySectionView: View {
                 }
 
                 HStack(spacing: 20) {
+                    LabeledContent("屏幕类型", value: "\(display.hardwareTypeLabel)（\(display.arrangementRole.title)）")
                     LabeledContent("物理分辨率", value: display.nativeSummary)
                     LabeledContent("当前逻辑分辨率", value: "\(display.logicalWidth) × \(display.logicalHeight)")
                     LabeledContent("刷新率", value: display.refreshRate > 0 ? String(format: "%.0f Hz", display.refreshRate.rounded()) : "未知")
@@ -168,15 +170,15 @@ struct DisplaySectionView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
 
-                    if display.hiDPIEvaluation.presets.count > 1 {
-                        presetGrid(presets: display.hiDPIEvaluation.presets, display: display, theme: theme)
+                    if !display.hiDPIEvaluation.presets.isEmpty {
+                        presetList(presets: display.hiDPIEvaluation.presets, display: display, theme: theme)
                     }
 
                 case .nativeAvailable:
                     Text("该显示器内置了系统原生 HiDPI 缩放档位，可直接切换而无需虚拟屏开销。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    presetGrid(presets: display.hiDPIEvaluation.presets, display: display, theme: theme)
+                    presetList(presets: display.hiDPIEvaluation.presets, display: display, theme: theme)
 
                 case .unsupported:
                     Text("该显示器未暴露原生 HiDPI 模式（支持 1K/2K/带鱼屏等任意分辨率）。DeskBridge 可通过实时虚拟屏镜像渲染 2× 锐利字体与图标，免重启、关闭或退出即恢复。")
@@ -200,31 +202,71 @@ struct DisplaySectionView: View {
                     }
 
                     if !display.hiDPIEvaluation.presets.isEmpty {
-                        presetGrid(presets: display.hiDPIEvaluation.presets, display: display, theme: theme)
+                        presetList(presets: display.hiDPIEvaluation.presets, display: display, theme: theme)
                     }
                 }
             }
         }
     }
 
-    private func presetGrid(presets: [HiDPIPreset], display: DisplayInfo, theme: ResolvedTheme) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(presets) { preset in
-                    let isCurrent = display.isCurrentlyHiDPI
-                        && display.logicalWidth == preset.logicalWidth
-                        && display.logicalHeight == preset.logicalHeight
-                    DeskBridgeActionButton(
-                        "\(preset.logicalWidth)×\(preset.logicalHeight)",
-                        theme: theme,
-                        role: isCurrent ? .primary : .secondary
-                    ) {
-                        state.applyHiDPIPreset(preset, for: display)
+    private func presetList(presets: [HiDPIPreset], display: DisplayInfo, theme: ResolvedTheme) -> some View {
+        VStack(spacing: 0) {
+            ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
+                let isCurrent = display.isCurrentlyHiDPI
+                    && display.logicalWidth == preset.logicalWidth
+                    && display.logicalHeight == preset.logicalHeight
+                Button {
+                    state.applyHiDPIPreset(preset, for: display)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+
+                        Text("\(preset.logicalWidth) × \(preset.logicalHeight)")
+                            .font(.subheadline.monospacedDigit().weight(isCurrent ? .semibold : .regular))
+                            .foregroundStyle(.primary)
+
+                        Text(preset.strategy == .nativeMode ? "原生 HiDPI" : "虚拟屏 2×")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        Text("渲染 \(preset.backingWidth) × \(preset.backingHeight)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+
+                        if isCurrent {
+                            DeskBridgeStatusBadge(text: "当前", tint: .blue, theme: theme)
+                        } else {
+                            Text("切换")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                        }
                     }
-                    .controlSize(.small)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(isCurrent ? Color.accentColor.opacity(0.10) : Color.clear)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if index < presets.count - 1 {
+                    Divider()
+                        .padding(.leading, 36)
                 }
             }
         }
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(theme == .liquidGlass ? 0.35 : 0.7),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+        )
     }
 
     private func colorControlCard(display: DisplayInfo, theme: ResolvedTheme) -> some View {
