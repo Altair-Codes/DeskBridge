@@ -214,6 +214,10 @@ extension CoreTests {
         XCTAssertTrue(eval.usableNativePresets.isEmpty)
         XCTAssertEqual(eval.recommendedOverrideResolutions.first, CustomLogicalResolution(width: 2560, height: 1440))
         XCTAssertTrue(eval.recommendedOverrideResolutions.contains(CustomLogicalResolution(width: 2304, height: 1296)))
+        XCTAssertEqual(eval.displayablePresets.map(\.logicalWidth), [2560, 2304, 2048, 1920, 1600])
+        XCTAssertEqual(eval.displayablePresets.first?.backingWidth, 5120)
+        XCTAssertEqual(eval.displayablePresets.first?.backingHeight, 2880)
+        XCTAssertEqual(eval.displayablePresets.first?.isNativeResolutionMatch, true)
     }
 
     func testNative4KMonitorRecognizes1080pHiDPIAsUsable() {

@@ -532,7 +532,8 @@ final class AppState {
 
         displayMessage = nil
         guard let displayManager else { return }
-        if displayManager.applyHiDPIPreset(preset, for: display) {
+        do {
+            try displayManager.applyHiDPIPreset(preset, for: display)
             var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
             pref.hiDPIEnabled = true
             pref.preferredHiDPIWidth = preset.logicalWidth
@@ -540,8 +541,8 @@ final class AppState {
             configuration.displayPreferences[display.storageKey] = pref
             saveConfiguration()
             refreshDisplays(probeDDC: false)
-        } else {
-            displayMessage = "切换至 \(preset.logicalWidth) × \(preset.logicalHeight) HiDPI 失败，当前接口或刷新率下系统未开放该模式。"
+        } catch {
+            displayMessage = error.localizedDescription
         }
     }
 
@@ -615,12 +616,8 @@ final class AppState {
 
         do {
             try await displayManager.uninstallNativeHiDPI(for: display)
-            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
-            pref.hiDPIEnabled = false
-            configuration.displayPreferences[display.storageKey] = pref
-            saveConfiguration()
             refreshDisplays(probeDDC: false)
-            displayMessage = "已移除系统原生 HiDPI 注入并恢复默认，请重新插拔显示器或重启 Mac 生效。"
+            displayMessage = "已清理残留的系统 Override 注入文件。"
         } catch {
             displayMessage = error.localizedDescription
         }

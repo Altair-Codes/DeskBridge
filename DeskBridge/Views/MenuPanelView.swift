@@ -153,12 +153,11 @@ struct MenuPanelView: View {
 
     @ViewBuilder
     private func quickHiDPIControl(display: DisplayInfo, theme: ResolvedTheme) -> some View {
-        switch display.hiDPIEvaluation.status {
-        case .builtInRetina:
+        if display.isBuiltIn {
             DeskBridgeStatusBadge(text: "原生 Retina", tint: .teal, theme: theme)
-        case .usableNativeActive:
+        } else if display.isCurrentlyHiDPI {
             HStack(spacing: 6) {
-                DeskBridgeStatusBadge(text: "原生 HiDPI", tint: .teal, theme: theme)
+                DeskBridgeStatusBadge(text: display.virtualHiDPIActive ? "2× HiDPI" : "原生 HiDPI", tint: .teal, theme: theme)
                 if display.canRestoreNativeLoDPI {
                     DeskBridgeActionButton("恢复 LoDPI", theme: theme, role: .secondary) {
                         state.restoreNativeLoDPI(for: display)
@@ -166,23 +165,11 @@ struct MenuPanelView: View {
                     .controlSize(.small)
                 }
             }
-        case .usableNativeAvailable:
-            if let preset = display.hiDPIEvaluation.usableNativePresets.first {
-                DeskBridgeActionButton("开启 \(preset.logicalWidth)×\(preset.logicalHeight) HiDPI", theme: theme, role: .secondary) {
-                    state.applyHiDPIPreset(preset, for: display)
-                }
-                .controlSize(.small)
+        } else if let preset = display.hiDPIEvaluation.displayablePresets.first {
+            DeskBridgeActionButton("开启 \(preset.logicalWidth)×\(preset.logicalHeight) HiDPI", theme: theme, role: .primary) {
+                state.applyHiDPIPreset(preset, for: display)
             }
-        case .needsOverrideInjection:
-            if display.overrideStatus.isInstalledByDeskBridge {
-                DeskBridgeStatusBadge(text: "待重插/重启生效", tint: .orange, theme: theme)
-            } else {
-                DeskBridgeActionButton("去主控台开启 HiDPI…", theme: theme, role: .secondary) {
-                    state.selection = .displays
-                    onOpenSettings()
-                }
-                .controlSize(.small)
-            }
+            .controlSize(.small)
         }
     }
 

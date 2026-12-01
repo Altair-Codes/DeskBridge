@@ -63,17 +63,25 @@ public struct HiDPIPreset: Identifiable, Equatable, Hashable, Sendable {
 public struct HiDPIEvaluation: Equatable, Sendable {
     public let status: NativeHiDPIStatus
     public let usableNativePresets: [HiDPIPreset]
+    public let synthesizedHiDPIPresets: [HiDPIPreset]
     public let recommendedOverrideResolutions: [CustomLogicalResolution]
     public let needsOverrideInjection: Bool
+
+    /// 当前显示器可直接点击切换的 2× HiDPI 档位列表（原生可用时优先用原生，2K/1080p/带鱼屏自动提供硬件加速 2× 档位）。
+    public var displayablePresets: [HiDPIPreset] {
+        usableNativePresets.isEmpty ? synthesizedHiDPIPresets : usableNativePresets
+    }
 
     public init(
         status: NativeHiDPIStatus,
         usableNativePresets: [HiDPIPreset],
+        synthesizedHiDPIPresets: [HiDPIPreset] = [],
         recommendedOverrideResolutions: [CustomLogicalResolution],
         needsOverrideInjection: Bool
     ) {
         self.status = status
         self.usableNativePresets = usableNativePresets
+        self.synthesizedHiDPIPresets = synthesizedHiDPIPresets
         self.recommendedOverrideResolutions = recommendedOverrideResolutions
         self.needsOverrideInjection = needsOverrideInjection
     }
@@ -104,11 +112,26 @@ public enum HiDPICalculator {
             nativePixelHeight: nativePixelHeight,
             customResolutions: customResolutions
         )
+        let synthesizedPresets = overrideResolutions.map { item in
+            let isNativeMatch = (item.width == nativePixelWidth && item.height == nativePixelHeight)
+            return HiDPIPreset(
+                logicalWidth: item.width,
+                logicalHeight: item.height,
+                backingWidth: item.width * 2,
+                backingHeight: item.height * 2,
+                scaleFactor: 2,
+                isNativeResolutionMatch: isNativeMatch,
+                label: isNativeMatch
+                    ? "\(item.width) × \(item.height)（原分辨率 2× HiDPI）"
+                    : "\(item.width) × \(item.height)（2× HiDPI）"
+            )
+        }
 
         if isBuiltIn {
             return HiDPIEvaluation(
                 status: .builtInRetina,
                 usableNativePresets: usablePresets,
+                synthesizedHiDPIPresets: [],
                 recommendedOverrideResolutions: [],
                 needsOverrideInjection: false
             )
@@ -118,6 +141,7 @@ public enum HiDPICalculator {
             return HiDPIEvaluation(
                 status: .usableNativeActive,
                 usableNativePresets: usablePresets,
+                synthesizedHiDPIPresets: synthesizedPresets,
                 recommendedOverrideResolutions: overrideResolutions,
                 needsOverrideInjection: false
             )
@@ -127,6 +151,7 @@ public enum HiDPICalculator {
             return HiDPIEvaluation(
                 status: .usableNativeAvailable,
                 usableNativePresets: usablePresets,
+                synthesizedHiDPIPresets: synthesizedPresets,
                 recommendedOverrideResolutions: overrideResolutions,
                 needsOverrideInjection: false
             )
@@ -135,6 +160,7 @@ public enum HiDPICalculator {
         return HiDPIEvaluation(
             status: .needsOverrideInjection,
             usableNativePresets: [],
+            synthesizedHiDPIPresets: synthesizedPresets,
             recommendedOverrideResolutions: overrideResolutions,
             needsOverrideInjection: true
         )

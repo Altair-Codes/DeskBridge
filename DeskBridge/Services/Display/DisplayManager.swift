@@ -9,6 +9,7 @@ final class DisplayManager {
 
     private let ddcController = DDCController()
     private let colorService = DisplayColorService()
+    private let virtualHiDPIManager = VirtualHiDPIManager()
     private let overrideService = NativeHiDPIOverrideService()
 
     private let canChangeBrightnessFn: DisplayServicesCanChangeFn?
@@ -19,6 +20,7 @@ final class DisplayManager {
     private var reconfigDebounce: DispatchWorkItem?
     private var lastOnlineDisplayIDs: Set<CGDirectDisplayID> = []
     private var appliedColorSignature: [CGDirectDisplayID: String] = [:]
+    private var autoRestoreAttempted: Set<CGDirectDisplayID> = []
 
     private var cachedSoftwareBrightness: [CGDirectDisplayID: Double] = [:]
     private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
@@ -54,12 +56,17 @@ final class DisplayManager {
         reconfigDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let currentSet = Set(self.fetchOnlineDisplayIDs())
-            let topologyChanged = (currentSet != self.lastOnlineDisplayIDs)
+            let onlineIDs = self.fetchOnlineDisplayIDs()
+            let virtualIDs = self.virtualHiDPIManager.managedVirtualDisplayIDs
+            let currentPhysicalSet = Set(onlineIDs.filter {
+                !virtualIDs.contains($0) && CGDisplayVendorNumber($0) != VirtualHiDPIManager.virtualVendorID
+            })
+            let topologyChanged = (currentPhysicalSet != self.lastOnlineDisplayIDs)
             if topologyChanged {
                 self.ddcController.invalidateCache()
-                self.ddcSupportCache = self.ddcSupportCache.filter { currentSet.contains($0.key) }
-                self.appliedColorSignature = self.appliedColorSignature.filter { currentSet.contains($0.key) }
+                self.ddcSupportCache = self.ddcSupportCache.filter { currentPhysicalSet.contains($0.key) }
+                self.appliedColorSignature = self.appliedColorSignature.filter { currentPhysicalSet.contains($0.key) }
+                self.autoRestoreAttempted = self.autoRestoreAttempted.intersection(currentPhysicalSet)
             }
             self.onDisplaysChanged(topologyChanged)
         }
@@ -79,8 +86,15 @@ final class DisplayManager {
         probeDDC: Bool,
         onDDCProbed: @escaping @Sendable (CGDirectDisplayID) -> Void
     ) -> [DisplayInfo] {
-        let physicalIDs = fetchOnlineDisplayIDs()
-        lastOnlineDisplayIDs = Set(physicalIDs)
+        let onlineIDs = fetchOnlineDisplayIDs()
+        virtualHiDPIManager.cleanupDisconnected(onlineDisplayIDs: Set(onlineIDs))
+        let virtualIDs = virtualHiDPIManager.managedVirtualDisplayIDs
+        let physicalIDs = onlineIDs.filter {
+            !virtualIDs.contains($0) && CGDisplayVendorNumber($0) != VirtualHiDPIManager.virtualVendorID
+        }
+        let physicalSet = Set(physicalIDs)
+        lastOnlineDisplayIDs = physicalSet
+        autoRestoreAttempted = autoRestoreAttempted.intersection(physicalSet)
 
         let screenNamesByID = Dictionary(
             uniqueKeysWithValues: NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, String)? in
@@ -93,8 +107,10 @@ final class DisplayManager {
 
         var displays: [DisplayInfo] = []
         for displayID in physicalIDs {
+            let activeVirtual = virtualHiDPIManager.activeInfo(for: displayID)
             let isBuiltIn = CGDisplayIsBuiltin(displayID) != 0
-            let isMain = CGDisplayIsMain(displayID) != 0
+            let isMain = (CGDisplayIsMain(displayID) != 0)
+                || (activeVirtual != nil && CGDisplayIsMain(activeVirtual!.virtualID) != 0)
             let vendor = CGDisplayVendorNumber(displayID)
             let model = CGDisplayModelNumber(displayID)
             let serial = CGDisplaySerialNumber(displayID)
@@ -118,7 +134,8 @@ final class DisplayManager {
                 )
             }
 
-            let nativeSize = resolveNativePixels(modes: descriptors, fallbackMode: currentCGMode, displayID: displayID)
+            let resolvedNative = resolveNativePixels(modes: descriptors, fallbackMode: currentCGMode, displayID: displayID)
+            let nativeSize = activeVirtual.map { (width: $0.nativePixelWidth, height: $0.nativePixelHeight) } ?? resolvedNative
             let currentDescriptor = DisplayModeDescriptor(
                 logicalWidth: currentCGMode?.width ?? CGDisplayPixelsWide(displayID),
                 logicalHeight: currentCGMode?.height ?? CGDisplayPixelsHigh(displayID),
@@ -137,15 +154,25 @@ final class DisplayManager {
             )
 
             let overrideStatus = isBuiltIn ? .notInstalled : overrideService.inspectStatus(vendorID: vendor, productID: model)
-            let isPhysicallyMirrored = CGDisplayIsInMirrorSet(displayID) != 0
+            let isPhysicallyMirrored = (CGDisplayIsInMirrorSet(displayID) != 0) && (activeVirtual == nil)
             let arrangementRole = DisplayRoleClassifier.classify(
                 isMain: isMain,
                 isPhysicallyMirrored: isPhysicallyMirrored,
                 totalPhysicalDisplayCount: physicalIDs.count
             )
 
-            let refreshOptions = buildRefreshOptions(modes: allCGModes, currentMode: currentCGMode)
+            let computedRefreshOptions = buildRefreshOptions(modes: allCGModes, currentMode: currentCGMode)
+            let refreshOptions = (activeVirtual?.physicalRefreshOptions.isEmpty == false)
+                ? activeVirtual!.physicalRefreshOptions
+                : computedRefreshOptions
             let sizeMM = CGDisplayScreenSize(displayID)
+
+            let logicalWidth = activeVirtual?.logicalWidth ?? currentDescriptor.logicalWidth
+            let logicalHeight = activeVirtual?.logicalHeight ?? currentDescriptor.logicalHeight
+            let backingWidth = activeVirtual.map { $0.logicalWidth * 2 } ?? currentDescriptor.pixelWidth
+            let backingHeight = activeVirtual.map { $0.logicalHeight * 2 } ?? currentDescriptor.pixelHeight
+            let refreshRate = activeVirtual?.refreshRate ?? currentDescriptor.refreshRate
+            let isCurrentlyHiDPI = (activeVirtual != nil) || currentDescriptor.isNativeHiDPI
 
             let (brightnessMode, brightnessValue) = resolveBrightnessState(
                 displayID: displayID,
@@ -156,6 +183,34 @@ final class DisplayManager {
 
             if probeDDC, !isBuiltIn, ddcSupportCache[displayID] == nil {
                 probeDDCCapabilities(for: displayID, onDone: onDDCProbed)
+            }
+
+            // 热插拔、唤醒或启动后自动恢复用户上次保存的 2× HiDPI 档位
+            if !isBuiltIn,
+               activeVirtual == nil,
+               evaluation.status == .needsOverrideInjection,
+               pref.hiDPIEnabled,
+               !autoRestoreAttempted.contains(displayID),
+               let targetPreset = resolvePreferredPreset(from: evaluation.displayablePresets, preference: pref) {
+                autoRestoreAttempted.insert(displayID)
+                let capturedRefreshOptions = computedRefreshOptions
+                let capturedRate = currentDescriptor.refreshRate
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if (try? self.virtualHiDPIManager.enable(
+                        for: displayID,
+                        name: name,
+                        nativePixelWidth: nativeSize.width,
+                        nativePixelHeight: nativeSize.height,
+                        logicalWidth: targetPreset.logicalWidth,
+                        logicalHeight: targetPreset.logicalHeight,
+                        refreshRate: capturedRate,
+                        physicalSizeMM: sizeMM,
+                        physicalRefreshOptions: capturedRefreshOptions
+                    )) != nil {
+                        self.onDisplaysChanged(false)
+                    }
+                }
             }
 
             let info = DisplayInfo(
@@ -170,19 +225,20 @@ final class DisplayManager {
                 arrangementRole: arrangementRole,
                 nativePixelWidth: nativeSize.width,
                 nativePixelHeight: nativeSize.height,
-                logicalWidth: currentDescriptor.logicalWidth,
-                logicalHeight: currentDescriptor.logicalHeight,
-                backingPixelWidth: currentDescriptor.pixelWidth,
-                backingPixelHeight: currentDescriptor.pixelHeight,
-                refreshRate: currentDescriptor.refreshRate,
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                backingPixelWidth: backingWidth,
+                backingPixelHeight: backingHeight,
+                refreshRate: refreshRate,
                 physicalSizeMM: sizeMM,
-                isCurrentlyHiDPI: currentDescriptor.isNativeHiDPI,
+                isCurrentlyHiDPI: isCurrentlyHiDPI,
                 brightnessMode: brightnessMode,
                 brightness: brightnessValue,
                 supportsDDCContrast: contrastState.supported,
                 ddcContrast: contrastState.value,
                 refreshOptions: refreshOptions,
                 hiDPIEvaluation: evaluation,
+                virtualHiDPIActive: activeVirtual != nil,
                 overrideStatus: overrideStatus,
                 colorAdjustEnabled: pref.colorAdjustEnabled,
                 colorTemperatureKelvin: pref.colorTemperatureKelvin,
@@ -271,6 +327,9 @@ final class DisplayManager {
     }
 
     func setRefreshRate(_ rate: Double, for displayID: CGDirectDisplayID) -> Bool {
+        if virtualHiDPIManager.activeInfo(for: displayID) != nil {
+            return virtualHiDPIManager.updateRefreshRate(rate, for: displayID)
+        }
         guard let currentMode = CGDisplayCopyDisplayMode(displayID) else { return false }
         let modes = copyAllModes(for: displayID)
         guard let target = modes
@@ -286,27 +345,75 @@ final class DisplayManager {
         return CGDisplaySetDisplayMode(displayID, target, nil) == .success
     }
 
-    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) -> Bool {
+    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) throws {
+        autoRestoreAttempted.insert(display.id)
+
+        // 若当前物理显示器本身已暴露该实用级原生 HiDPI 档位（如 4K/5K 屏），优先走单管线原生切换
         let modes = copyAllModes(for: display.id)
-        let matches = modes.filter {
+        let nativeMatches = modes.filter {
             $0.width == preset.logicalWidth &&
             $0.height == preset.logicalHeight &&
-            $0.pixelWidth > $0.width
+            $0.pixelWidth > $0.width &&
+            HiDPICalculator.isUsableNativeHiDPI(
+                mode: DisplayModeDescriptor(
+                    logicalWidth: $0.width,
+                    logicalHeight: $0.height,
+                    pixelWidth: $0.pixelWidth,
+                    pixelHeight: $0.pixelHeight,
+                    refreshRate: $0.refreshRate
+                ),
+                nativePixelWidth: display.nativePixelWidth,
+                nativePixelHeight: display.nativePixelHeight,
+                isBuiltIn: display.isBuiltIn
+            )
         }
-        guard let chosen = matches.min(by: {
+
+        if let chosen = nativeMatches.min(by: {
             let d0 = abs($0.refreshRate - display.refreshRate)
             let d1 = abs($1.refreshRate - display.refreshRate)
             if abs(d0 - d1) < 0.5 {
                 return $0.refreshRate > $1.refreshRate
             }
             return d0 < d1
-        }) else {
-            return false
+        }) {
+            if virtualHiDPIManager.activeInfo(for: display.id) != nil {
+                virtualHiDPIManager.disable(for: display.id)
+            }
+            guard CGDisplaySetDisplayMode(display.id, chosen, nil) == .success else {
+                throw NSError(
+                    domain: "DeskBridge.Display",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "切换原生 \(preset.logicalWidth) × \(preset.logicalHeight) HiDPI 失败。"]
+                )
+            }
+            return
         }
-        return CGDisplaySetDisplayMode(display.id, chosen, nil) == .success
+
+        // Apple Silicon 下 2K / 1080p / 带鱼屏受 DCP 硬件缓冲上限限制无原生 2× 档位，直接启用硬件加速 2× 渲染管线（秒级生效，免插拔免重启）
+        try virtualHiDPIManager.enable(
+            for: display.id,
+            name: display.name,
+            nativePixelWidth: display.nativePixelWidth,
+            nativePixelHeight: display.nativePixelHeight,
+            logicalWidth: preset.logicalWidth,
+            logicalHeight: preset.logicalHeight,
+            refreshRate: display.refreshRate,
+            physicalSizeMM: display.physicalSizeMM,
+            physicalRefreshOptions: display.refreshOptions
+        )
     }
 
     func restoreNativeLoDPI(for display: DisplayInfo) -> Bool {
+        autoRestoreAttempted.remove(display.id)
+        if virtualHiDPIManager.activeInfo(for: display.id) != nil {
+            virtualHiDPIManager.disable(for: display.id)
+            _ = applyNativeOneXModeIfAvailable(for: display)
+            return true
+        }
+        return applyNativeOneXModeIfAvailable(for: display)
+    }
+
+    private func applyNativeOneXModeIfAvailable(for display: DisplayInfo) -> Bool {
         let modes = copyAllModes(for: display.id)
         let matches = modes.filter {
             $0.width == display.nativePixelWidth &&
@@ -325,6 +432,15 @@ final class DisplayManager {
             return false
         }
         return CGDisplaySetDisplayMode(display.id, chosen, nil) == .success
+    }
+
+    private func resolvePreferredPreset(from presets: [HiDPIPreset], preference: DisplayPreference) -> HiDPIPreset? {
+        if let w = preference.preferredHiDPIWidth,
+           let h = preference.preferredHiDPIHeight,
+           let matched = presets.first(where: { $0.logicalWidth == w && $0.logicalHeight == h }) {
+            return matched
+        }
+        return presets.first
     }
 
     func installNativeHiDPI(for display: DisplayInfo, resolutions: [CustomLogicalResolution]) async throws {
@@ -400,6 +516,7 @@ final class DisplayManager {
     }
 
     func shutdownCleanup() {
+        virtualHiDPIManager.disableAll()
         colorService.restoreAllColorAdjustments()
     }
 

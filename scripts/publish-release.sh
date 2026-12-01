@@ -47,9 +47,9 @@ echo "==> [4/4] 发布 GitHub Release ${TAG}..."
 NOTES="## DeskBridge ${TAG}
 
 ### 主要更新
-- **纯系统原生 HiDPI**：采用标准 macOS Display Override 注入方案解锁原生分辨率 HiDPI，支持自定义逻辑分辨率、一键还原原始 LoDPI 与卸载还原，彻底移除高开销镜像方案。
-- **深度性能与内存治理**：优化触控板滚轮直通路径、降低后台 I2C/平滑队列抢占、滑块拖动与防抖落盘分离、异步化色彩描述文件枚举，稳态物理内存压缩在 100 MB 以内。
-- **热更新验证产物**：同时附带 \`DeskBridge-${TAG}.zip\`（应用内热更新校验包）与 \`DeskBridge-${TAG}.dmg\`（首次拖拽安装镜像）及各自 SHA-256 摘要文件。"
+- **修复 Apple Silicon 下 2K / 1080p / 带鱼屏 HiDPI 不生效问题**：针对 macOS 热插拔不重载 Override 且 Apple Silicon DCP 硬件管线忽略超原生像素 \`scale-resolutions\` 的限制，恢复并升级硬件加速 2× 渲染管线（同时注册 2×/1× 缓冲并锁定物理面板原生像素与目标刷新率），点击列表即可秒级切换 \`2560×1440\`、\`2048×1152\`、\`1920×1080\` 等 2× HiDPI，免密码、免插拔、免重启；同时支持启动/唤醒/热插拔自动恢复与旧版残留 Override 一键清理。
+- **保留 4K/5K 原生单管线优先策略**：对本身已开放实用级原生 HiDPI 的高分显示器继续走系统单管线直切，零额外开销。
+- **低占用门禁校验**：稳态物理内存保持在 100 MB 以内，附带 \`DeskBridge-${TAG}.zip\`（应用内热更新包）与 \`DeskBridge-${TAG}.dmg\` 及各自 SHA-256 摘要文件。"
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   if gh release view "$TAG" >/dev/null 2>&1; then

@@ -53,6 +53,7 @@ struct DisplayInfo: Identifiable, Equatable {
     var ddcContrast: Double
     let refreshOptions: [DisplayRefreshOption]
     let hiDPIEvaluation: HiDPIEvaluation
+    let virtualHiDPIActive: Bool
     let overrideStatus: DisplayOverrideStatus
     var colorAdjustEnabled: Bool
     var colorTemperatureKelvin: Double
