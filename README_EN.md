@@ -35,10 +35,10 @@
 - **Brightness**: Native `DisplayServices` for built-in displays; Apple Silicon `IOAVService` **DDC/CI hardware backlight** (VCP `0x10`) for external monitors with automatic flicker-free software gamma dimming fallback.
 - **Refresh Rate Switching**: One-click switching across all supported refresh rates at the active resolution.
 - **Color & ICC Profiles**: On-demand ColorSync ICC profile picker, DDC hardware contrast (VCP `0x12`), optional software color temperature (2700K–9000K) & gamma tuning, plus one-click reset.
-- **Universal HiDPI (1080p / 2K / Ultrawide)**:
-  - Automatically skips virtual displays if a monitor already runs native HiDPI;
-  - Prefers hidden native HiDPI modes when available;
-  - Uses `CGVirtualDisplay` real-time 2× mirroring on non-HiDPI monitors—no SIP changes, no admin password, and no reboot required.
+- **Universal Native HiDPI (1080p / 2K / Ultrawide)**:
+  - Recognizes built-in Retina and native 4K/5K HiDPI displays automatically without unnecessary overrides;
+  - Filters out impractical half-resolution modes (e.g., `1280×720` on 2K monitors) and injects native macOS Display Override profiles to unlock **native-resolution 2× HiDPI (`2560×1440` HiDPI)** and custom logical resolutions;
+  - Pure single-pipeline GPU scaling with zero virtual display mirroring overhead and one-click restore.
 
 ### 2. Per-Device Keyboard Mapping
 - Matches external keyboards strictly by `VendorID` / `ProductID` / `LocationID` so the built-in MacBook keyboard is never altered.

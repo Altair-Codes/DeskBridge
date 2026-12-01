@@ -32,13 +32,16 @@ public enum ColorTemperatureMath {
     public static let neutralKelvin: Double = 6500
     public static let minSoftwareBrightness: Double = 0.15
 
+    private static let neutralBaseline = rawTannerRGB(kelvin: neutralKelvin)
+    private static let linear256: [Float] = (0..<256).map { Float($0) / 255.0 }
+
     public static func rgbGain(forKelvin rawKelvin: Double) -> RGBGain {
         let kelvin = min(max(rawKelvin, minKelvin), maxKelvin)
         if abs(kelvin - neutralKelvin) < 25 {
             return RGBGain(red: 1.0, green: 1.0, blue: 1.0)
         }
         let target = rawTannerRGB(kelvin: kelvin)
-        let baseline = rawTannerRGB(kelvin: neutralKelvin)
+        let baseline = neutralBaseline
         let r = target.red / baseline.red
         let g = target.green / baseline.green
         let b = target.blue / baseline.blue
@@ -63,22 +66,40 @@ public enum ColorTemperatureMath {
             && abs(kelvin - neutralKelvin) < 25
 
         if isIdentity {
+            if count == 256 {
+                return GammaLUT(red: linear256, green: linear256, blue: linear256, isIdentity: true)
+            }
             let linear = (0..<count).map { Float($0) / Float(count - 1) }
             return GammaLUT(red: linear, green: linear, blue: linear, isIdentity: true)
         }
 
         let gain = rgbGain(forKelvin: kelvin)
-        let invGamma = 1.0 / gamma
+        let invDenom = Float(1.0 / Double(count - 1))
+        let invGamma = Float(1.0 / gamma)
+        let isLinearGamma = abs(gamma - 1.0) < 0.0005
+        let rScale = Float(brightness * gain.red)
+        let gScale = Float(brightness * gain.green)
+        let bScale = Float(brightness * gain.blue)
+
         var red = [Float](repeating: 0, count: count)
         var green = [Float](repeating: 0, count: count)
         var blue = [Float](repeating: 0, count: count)
 
-        for i in 0..<count {
-            let x = Double(i) / Double(count - 1)
-            let base = pow(x, invGamma) * brightness
-            red[i] = Float(min(max(base * gain.red, 0.0), 1.0))
-            green[i] = Float(min(max(base * gain.green, 0.0), 1.0))
-            blue[i] = Float(min(max(base * gain.blue, 0.0), 1.0))
+        red.withUnsafeMutableBufferPointer { rBuf in
+            green.withUnsafeMutableBufferPointer { gBuf in
+                blue.withUnsafeMutableBufferPointer { bBuf in
+                    for i in 0..<count {
+                        let x = Float(i) * invDenom
+                        let base = isLinearGamma ? x : powf(x, invGamma)
+                        let rv = base * rScale
+                        let gv = base * gScale
+                        let bv = base * bScale
+                        rBuf[i] = rv > 1.0 ? 1.0 : (rv < 0.0 ? 0.0 : rv)
+                        gBuf[i] = gv > 1.0 ? 1.0 : (gv < 0.0 ? 0.0 : gv)
+                        bBuf[i] = bv > 1.0 ? 1.0 : (bv < 0.0 ? 0.0 : bv)
+                    }
+                }
+            }
         }
         return GammaLUT(red: red, green: green, blue: blue, isIdentity: false)
     }

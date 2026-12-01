@@ -6,3 +6,4 @@ dist/
 DerivedData/
 *.xcuserstate
 xcuserdata/
+docs/media/*.mp4

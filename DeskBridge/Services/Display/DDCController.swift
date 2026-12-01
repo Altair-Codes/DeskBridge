@@ -25,7 +25,7 @@ final class DDCController {
     private let createWithService: IOAVServiceCreateWithServiceFn?
     private let readI2C: IOAVServiceReadI2CFn?
     private let writeI2C: IOAVServiceWriteI2CFn?
-    private let ioQueue = DispatchQueue(label: "com.songh.deskbridge.ddc", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.songh.deskbridge.ddc", qos: .utility)
     private var cachedServices: [CGDirectDisplayID: CFTypeRef] = [:]
     private var pendingWrites: [String: DispatchWorkItem] = [:]
 
@@ -47,7 +47,22 @@ final class DDCController {
 
     func invalidateCache() {
         ioQueue.async { [weak self] in
-            self?.cachedServices.removeAll()
+            guard let self else { return }
+            for work in self.pendingWrites.values {
+                work.cancel()
+            }
+            self.pendingWrites.removeAll()
+            self.cachedServices.removeAll()
+        }
+    }
+
+    func cancelPendingWrites() {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            for work in self.pendingWrites.values {
+                work.cancel()
+            }
+            self.pendingWrites.removeAll()
         }
     }
 

@@ -146,9 +146,13 @@ struct AppSettingsSectionView: View {
                     Text("内存优化与隐私")
                         .font(.headline)
                     Spacer()
-                    Text(String(format: "当前物理内存：%.1f MB", state.memoryFootprintMB))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    DeskBridgeStatusBadge(
+                        text: state.isWithinMemoryBudget
+                            ? String(format: "%.1f / %.0f MB 达标", state.memoryFootprintMB, AppState.memoryBudgetLimitMB)
+                            : String(format: "%.1f MB 超出预算", state.memoryFootprintMB),
+                        tint: state.isWithinMemoryBudget ? .green : .red,
+                        theme: theme
+                    )
                 }
 
                 HStack(spacing: 8) {

@@ -20,7 +20,7 @@ final class MouseScrollController {
     private var runLoopSource: CFRunLoopSource?
     private var animationTimer: DispatchSourceTimer?
     private var workspaceObserver: NSObjectProtocol?
-    private let timerQueue = DispatchQueue(label: "com.songh.deskbridge.mouse.scroll", qos: .userInteractive)
+    private let timerQueue = DispatchQueue(label: "com.songh.deskbridge.mouse.scroll", qos: .userInitiated)
 
     var isTapActive: Bool { eventTap != nil }
 
@@ -175,8 +175,17 @@ final class MouseScrollController {
         }
 
         let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        // 触控板连续手势直接无锁放行，零锁竞争、零 CPU 开销。
+        if isContinuous {
+            return Unmanaged.passUnretained(event)
+        }
+
         let deltaY = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
         let deltaX = event.getDoubleValueField(.scrollWheelEventDeltaAxis2)
+        if deltaX == 0 && deltaY == 0 {
+            return Unmanaged.passUnretained(event)
+        }
+
         let isShift = event.flags.contains(.maskShift)
 
         enum Action {
@@ -233,9 +242,11 @@ final class MouseScrollController {
     private func ensureTimerRunning() {
         timerQueue.async { [weak self] in
             guard let self else { return }
-            if self.animationTimer != nil { return }
+            guard self.animationTimer == nil else { return }
+            let shouldRun = self.lock.withLock { $0.timerRunning }
+            guard shouldRun else { return }
             let timer = DispatchSource.makeTimerSource(queue: self.timerQueue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+            timer.schedule(deadline: .now(), repeating: .milliseconds(12), leeway: .milliseconds(2))
             timer.setEventHandler { [weak self] in
                 self?.stepSmoothAnimation()
             }
@@ -246,11 +257,11 @@ final class MouseScrollController {
 
     private func stopTimer() {
         timerQueue.async { [weak self] in
-            self?.cancelTimerOnQueue()
+            self?.cancelTimerAndResetFlagOnQueue()
         }
     }
 
-    private func cancelTimerOnQueue() {
+    private func cancelTimerAndResetFlagOnQueue() {
         animationTimer?.cancel()
         animationTimer = nil
         lock.withLock { state in
@@ -259,31 +270,39 @@ final class MouseScrollController {
     }
 
     private func stepSmoothAnimation() {
-        let now = CFAbsoluteTimeGetCurrent()
-        let stepResult: SmoothScrollStep = lock.withLock { state in
-            let dt = min(max(now - state.lastTickTime, 0.002), 0.05)
-            state.lastTickTime = now
-            return state.smoothState.step(dt: dt, durationMs: state.preference.smoothDurationMs)
-        }
-
-        if abs(stepResult.dx) >= 0.05 || abs(stepResult.dy) >= 0.05 {
-            if let synthetic = CGEvent(
-                scrollWheelEvent2Source: nil,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: Int32(stepResult.dy.rounded()),
-                wheel2: Int32(stepResult.dx.rounded()),
-                wheel3: 0
-            ) {
-                synthetic.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: stepResult.dy)
-                synthetic.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: stepResult.dx)
-                synthetic.setIntegerValueField(.eventSourceUserData, value: Self.syntheticMarker)
-                synthetic.post(tap: .cgSessionEventTap)
+        autoreleasepool {
+            let now = CFAbsoluteTimeGetCurrent()
+            let (stepResult, shouldCancelTimer): (SmoothScrollStep, Bool) = lock.withLock { state in
+                let dt = min(max(now - state.lastTickTime, 0.002), 0.05)
+                state.lastTickTime = now
+                let result = state.smoothState.step(dt: dt, durationMs: state.preference.smoothDurationMs)
+                if result.isFinished {
+                    state.timerRunning = false
+                    return (result, true)
+                }
+                return (result, false)
             }
-        }
 
-        if stepResult.isFinished {
-            cancelTimerOnQueue()
+            if abs(stepResult.dx) >= 0.05 || abs(stepResult.dy) >= 0.05 {
+                if let synthetic = CGEvent(
+                    scrollWheelEvent2Source: nil,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: Int32(stepResult.dy.rounded()),
+                    wheel2: Int32(stepResult.dx.rounded()),
+                    wheel3: 0
+                ) {
+                    synthetic.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: stepResult.dy)
+                    synthetic.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: stepResult.dx)
+                    synthetic.setIntegerValueField(.eventSourceUserData, value: Self.syntheticMarker)
+                    synthetic.post(tap: .cgSessionEventTap)
+                }
+            }
+
+            if shouldCancelTimer {
+                animationTimer?.cancel()
+                animationTimer = nil
+            }
         }
     }
 }

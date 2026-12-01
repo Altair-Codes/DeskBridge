@@ -61,7 +61,7 @@ struct OverviewSectionView: View {
                             }
                             Spacer()
                             DeskBridgeStatusBadge(
-                                text: display.virtualHiDPIActive ? "虚拟 HiDPI" : (display.isCurrentlyHiDPI ? "原生 HiDPI" : "LoDPI"),
+                                text: display.isCurrentlyHiDPI ? "原生 HiDPI" : "LoDPI",
                                 tint: display.isCurrentlyHiDPI ? .teal : .secondary,
                                 theme: theme
                             )
@@ -178,8 +178,11 @@ struct OverviewSectionView: View {
                     Label("低占用事件驱动", systemImage: "bolt.shield")
                         .font(.headline)
                     Spacer()
-                    Text(String(format: "%.1f MB", state.memoryFootprintMB))
-                        .font(.title3.monospacedDigit().bold())
+                    DeskBridgeStatusBadge(
+                        text: String(format: "%.1f MB · 预算 < %.0f MB", state.memoryFootprintMB, AppState.memoryBudgetLimitMB),
+                        tint: state.isWithinMemoryBudget ? .green : .red,
+                        theme: theme
+                    )
                 }
 
                 Text("无轮询定时器，空闲 0% CPU；关闭此窗口自动释放可重建缓存。版本：v\(state.currentAppVersion)")

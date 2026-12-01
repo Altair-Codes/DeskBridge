@@ -88,17 +88,8 @@ struct DeskBridgeGlassContainer<Content: View>: View {
     }
 
     var body: some View {
-        if theme == .liquidGlass {
-            if #available(macOS 26.0, *) {
-                GlassEffectContainer(spacing: spacing) {
-                    content
-                }
-            } else {
-                content
-            }
-        } else {
-            content
-        }
+        // 避免大面积嵌套 GlassEffectContainer 引发整页多卡片高频重采样导致 CPU/GPU 飙升
+        content
     }
 }
 
@@ -174,27 +165,12 @@ struct DeskBridgeStatusBadge: View {
     let theme: ResolvedTheme
 
     var body: some View {
-        let base = Text(text)
+        Text(text)
             .font(.caption.weight(.medium))
             .foregroundStyle(tint)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
-
-        if theme == .liquidGlass {
-            if #available(macOS 26.0, *) {
-                base
-                    .glassEffect(.regular.tint(tint.opacity(0.18)), in: Capsule())
-            } else {
-                classicBadge(base)
-            }
-        } else {
-            classicBadge(base)
-        }
-    }
-
-    private func classicBadge<V: View>(_ content: V) -> some View {
-        content
-            .background(tint.opacity(0.12), in: Capsule())
-            .overlay(Capsule().stroke(tint.opacity(0.35), lineWidth: 0.75))
+            .background(tint.opacity(theme == .liquidGlass ? 0.14 : 0.12), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.32), lineWidth: 0.75))
     }
 }

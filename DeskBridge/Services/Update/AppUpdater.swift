@@ -29,14 +29,14 @@ final class AppUpdater {
         }
     }
 
-    private let session: URLSession
-
-    init() {
+    private func makeEphemeralSession(delegate: URLSessionDelegate? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 120
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        session = URLSession(configuration: config)
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }
 
     func checkForUpdates(repository: String, currentVersion: String) async throws -> ReleaseCheckResult {
@@ -55,6 +55,8 @@ final class AppUpdater {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DeskBridge/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
+        let session = makeEphemeralSession()
+        defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw UpdaterError.networkError("无效响应")
@@ -79,7 +81,9 @@ final class AppUpdater {
         try await downloadFile(from: release.zipAsset.browserDownloadURL, to: zipURL, onProgress: onProgress)
 
         if let shaAsset = release.sha256Asset {
-            let (shaData, shaResp) = try await session.data(from: shaAsset.browserDownloadURL)
+            let shaSession = makeEphemeralSession()
+            defer { shaSession.finishTasksAndInvalidate() }
+            let (shaData, shaResp) = try await shaSession.data(from: shaAsset.browserDownloadURL)
             if let http = shaResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let expected = AppUpdateCore.parseSHA256Checksum(from: String(decoding: shaData, as: UTF8.self)) {
                 let actual = try computeSHA256(fileURL: zipURL)
@@ -217,7 +221,7 @@ final class AppUpdater {
         }
 
         let delegate = ProgressDelegate(destination: destination, onProgress: onProgress)
-        let dlSession = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let dlSession = makeEphemeralSession(delegate: delegate)
         defer { dlSession.finishTasksAndInvalidate() }
 
         _ = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in

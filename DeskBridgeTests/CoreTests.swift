@@ -177,24 +177,46 @@ extension CoreTests {
         XCTAssertEqual(loaded.update.skippedVersion, "v1.0.1")
     }
 
-    func testAlreadyActiveNativeHiDPIDoesNotRequestVirtualDisplay() {
-        let current = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
+    func testAlreadyActiveUsableNativeHiDPIDoesNotNeedInjection() {
+        let current = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 100)
+        let halfRes = DisplayModeDescriptor(logicalWidth: 1280, logicalHeight: 720, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 100)
         let eval = HiDPICalculator.evaluate(
-            nativePixelWidth: 5120,
-            nativePixelHeight: 2880,
+            nativePixelWidth: 2560,
+            nativePixelHeight: 1440,
             currentMode: current,
             availableModes: [
                 current,
-                DisplayModeDescriptor(logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60)
+                DisplayModeDescriptor(logicalWidth: 2048, logicalHeight: 1152, pixelWidth: 4096, pixelHeight: 2304, refreshRate: 100),
+                halfRes
             ],
             isBuiltIn: false
         )
-        XCTAssertEqual(eval.status, .alreadyActive)
-        XCTAssertFalse(eval.needsVirtualDisplay)
-        XCTAssertTrue(eval.presets.allSatisfy { $0.strategy == .nativeMode })
+        XCTAssertEqual(eval.status, .usableNativeActive)
+        XCTAssertFalse(eval.needsOverrideInjection)
+        // 必须隐藏过小的 1280×720 半倍档位，且置顶原分辨率 2560×1440
+        XCTAssertEqual(eval.usableNativePresets.map(\.logicalWidth), [2560, 2048])
+        XCTAssertTrue(eval.usableNativePresets.first?.isNativeResolutionMatch == true)
     }
 
-    func testNativeAvailableHiDPIUsesNativeStrategyWithoutVirtualDisplay() {
+    func test2KMonitorWithOnlyHalfRes1280x720RequiresOverrideInjection() {
+        let current = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 100)
+        let halfRes = DisplayModeDescriptor(logicalWidth: 1280, logicalHeight: 720, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 100)
+        let eval = HiDPICalculator.evaluate(
+            nativePixelWidth: 2560,
+            nativePixelHeight: 1440,
+            currentMode: current,
+            availableModes: [current, halfRes],
+            isBuiltIn: false,
+            customResolutions: [CustomLogicalResolution(width: 2304, height: 1296)]
+        )
+        XCTAssertEqual(eval.status, .needsOverrideInjection)
+        XCTAssertTrue(eval.needsOverrideInjection)
+        XCTAssertTrue(eval.usableNativePresets.isEmpty)
+        XCTAssertEqual(eval.recommendedOverrideResolutions.first, CustomLogicalResolution(width: 2560, height: 1440))
+        XCTAssertTrue(eval.recommendedOverrideResolutions.contains(CustomLogicalResolution(width: 2304, height: 1296)))
+    }
+
+    func testNative4KMonitorRecognizes1080pHiDPIAsUsable() {
         let current = DisplayModeDescriptor(logicalWidth: 3840, logicalHeight: 2160, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60)
         let hidpi1080 = DisplayModeDescriptor(logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60)
         let eval = HiDPICalculator.evaluate(
@@ -204,37 +226,51 @@ extension CoreTests {
             availableModes: [current, hidpi1080],
             isBuiltIn: false
         )
-        XCTAssertEqual(eval.status, .nativeAvailable)
-        XCTAssertFalse(eval.needsVirtualDisplay)
-        XCTAssertEqual(eval.presets.first?.logicalWidth, 1920)
-        XCTAssertEqual(eval.presets.first?.strategy, .nativeMode)
+        XCTAssertEqual(eval.status, .usableNativeAvailable)
+        XCTAssertFalse(eval.needsOverrideInjection)
+        XCTAssertEqual(eval.usableNativePresets.first?.logicalWidth, 1920)
     }
 
-    func testHiDPICalculatorGeneratesPresetsFor1080p2KAndUltrawide() {
-        let m1080 = DisplayModeDescriptor(logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60)
-        let eval1080 = HiDPICalculator.evaluate(nativePixelWidth: 1920, nativePixelHeight: 1080, currentMode: m1080, availableModes: [m1080], isBuiltIn: false)
-        XCTAssertEqual(eval1080.status, .unsupported)
-        XCTAssertTrue(eval1080.needsVirtualDisplay)
-        XCTAssertEqual(eval1080.presets.map(\.logicalWidth), [1920, 1600, 1440, 1280])
-
-        let m2K = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 144)
-        let eval2K = HiDPICalculator.evaluate(nativePixelWidth: 2560, nativePixelHeight: 1440, currentMode: m2K, availableModes: [m2K], isBuiltIn: false)
-        XCTAssertEqual(eval2K.status, .unsupported)
-        XCTAssertTrue(eval2K.needsVirtualDisplay)
-        XCTAssertEqual(eval2K.presets.map(\.logicalWidth), [2560, 2048, 1920, 1600])
-
-        let mUW = DisplayModeDescriptor(logicalWidth: 3440, logicalHeight: 1440, pixelWidth: 3440, pixelHeight: 1440, refreshRate: 100)
-        let evalUW = HiDPICalculator.evaluate(nativePixelWidth: 3440, nativePixelHeight: 1440, currentMode: mUW, availableModes: [mUW], isBuiltIn: false)
-        XCTAssertEqual(evalUW.status, .unsupported)
-        XCTAssertTrue(evalUW.needsVirtualDisplay)
-        XCTAssertTrue(evalUW.presets.contains(where: { $0.logicalWidth == 3440 && $0.logicalHeight == 1440 }))
-    }
-
-    func testHiDPICalculatorClampsMaxFramebufferBounds() {
+    func testHiDPICalculatorClampsCustomAndUltrawideOverrideBounds() {
         let mSuperUW = DisplayModeDescriptor(logicalWidth: 5120, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 1440, refreshRate: 120)
-        let eval = HiDPICalculator.evaluate(nativePixelWidth: 5120, nativePixelHeight: 1440, currentMode: mSuperUW, availableModes: [mSuperUW], isBuiltIn: false)
-        XCTAssertTrue(eval.presets.allSatisfy { $0.backingWidth <= 7680 && $0.backingHeight <= 4320 })
-        XCTAssertFalse(eval.presets.isEmpty)
+        let eval = HiDPICalculator.evaluate(
+            nativePixelWidth: 5120,
+            nativePixelHeight: 1440,
+            currentMode: mSuperUW,
+            availableModes: [mSuperUW],
+            isBuiltIn: false,
+            customResolutions: [
+                CustomLogicalResolution(width: 4000, height: 1440), // 2x 超出 7680 上限应被裁剪
+                CustomLogicalResolution(width: 3440, height: 1440)
+            ]
+        )
+        XCTAssertEqual(eval.status, .needsOverrideInjection)
+        XCTAssertTrue(eval.recommendedOverrideResolutions.allSatisfy { $0.width * 2 <= 7680 && $0.height * 2 <= 4320 })
+        XCTAssertFalse(eval.recommendedOverrideResolutions.contains(CustomLogicalResolution(width: 4000, height: 1440)))
+        XCTAssertTrue(eval.recommendedOverrideResolutions.contains(CustomLogicalResolution(width: 3440, height: 1440)))
+    }
+
+    func testDisplayOverridePlistBuilderRoundTripAndPathFormat() throws {
+        let path = DisplayOverridePath(vendorID: 0x1462, productID: 0x3fa5)
+        XCTAssertEqual(path.vendorDirectoryName, "DisplayVendorID-1462")
+        XCTAssertEqual(path.productFileName, "DisplayProductID-3fa5")
+        XCTAssertEqual(path.fullPath, "/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-1462/DisplayProductID-3fa5")
+
+        let resolutions = [
+            CustomLogicalResolution(width: 2560, height: 1440),
+            CustomLogicalResolution(width: 2048, height: 1152)
+        ]
+        let data = try DisplayOverridePlistBuilder.buildPlistData(
+            vendorID: 0x1462,
+            productID: 0x3fa5,
+            productName: "MSI MP275Q",
+            nativeWidth: 2560,
+            nativeHeight: 1440,
+            logicalResolutions: resolutions
+        )
+        let inspected = DisplayOverridePlistBuilder.inspectPlistData(data)
+        XCTAssertEqual(inspected?.isDeskBridgeManaged, true)
+        XCTAssertEqual(inspected?.logicalResolutions, resolutions)
     }
 
     func testColorTemperatureNeutralAndDirectionalGain() {
@@ -406,7 +442,7 @@ extension CoreTests {
             let res = resolutions[i % resolutions.count]
             let mode = DisplayModeDescriptor(logicalWidth: res.0, logicalHeight: res.1, pixelWidth: res.0, pixelHeight: res.1, refreshRate: 120)
             let eval = HiDPICalculator.evaluate(nativePixelWidth: res.0, nativePixelHeight: res.1, currentMode: mode, availableModes: [mode], isBuiltIn: false)
-            XCTAssertTrue(eval.presets.allSatisfy { $0.backingWidth <= 7680 && $0.backingHeight <= 4320 })
+            XCTAssertTrue(eval.recommendedOverrideResolutions.allSatisfy { $0.width * 2 <= 7680 && $0.height * 2 <= 4320 })
 
             let kelvin = 2700.0 + Double((i * 73) % 6300)
             let lut = ColorTemperatureMath.buildGammaLUT(entries: 256, brightness: 0.5, gamma: 1.15, kelvin: kelvin)
@@ -415,6 +451,114 @@ extension CoreTests {
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         XCTAssertLessThan(elapsed, 0.5)
+    }
+
+    func testStressMouseScroll100kMixedTrackpadAndMouseZeroLeak() {
+        let pref = MouseScrollPreference(
+            enabled: true,
+            reverseVertical: true,
+            reverseHorizontal: true,
+            smoothScrolling: true,
+            stepSize: 48,
+            smoothDurationMs: 240,
+            speedMultiplier: 1.8,
+            shiftHorizontalScroll: true,
+            excludedBundleIDs: ["com.apple.Terminal", "com.microsoft.VSCode"]
+        )
+        var smooth = SmoothScrollState()
+        let start = CFAbsoluteTimeGetCurrent()
+        var passthroughCount = 0
+        var smoothImpulseCount = 0
+
+        for i in 0..<100_000 {
+            let isTrackpad = (i % 2 == 0)
+            let isExcluded = (i % 17 == 0)
+            let isOpposite = (i % 23 == 0)
+            let input = MouseScrollInput(
+                deltaY: isOpposite ? -2.0 : 3.0,
+                deltaX: (i % 13 == 0) ? 1.0 : 0.0,
+                isContinuous: isTrackpad,
+                isShiftPressed: (i % 9 == 0),
+                frontmostBundleID: isExcluded ? "com.microsoft.vscode" : "com.apple.Safari"
+            )
+            switch MouseScrollEngine.decide(input: input, preference: pref) {
+            case .passthrough:
+                passthroughCount += 1
+            case .direct:
+                XCTFail("Expected smoothImpulse when smoothScrolling is true")
+            case .smoothImpulse(let dx, let dy):
+                smoothImpulseCount += 1
+                smooth.addImpulse(dx: dx, dy: dy)
+                let step = smooth.step(dt: 0.012, durationMs: pref.smoothDurationMs)
+                XCTAssertTrue(step.dx.isFinite && step.dy.isFinite)
+                XCTAssertLessThanOrEqual(abs(smooth.remainingX), 1800.0)
+                XCTAssertLessThanOrEqual(abs(smooth.remainingY), 1800.0)
+            }
+        }
+
+        var settled = false
+        for _ in 0..<300 {
+            let step = smooth.step(dt: 0.012, durationMs: pref.smoothDurationMs)
+            XCTAssertTrue(step.dx.isFinite && step.dy.isFinite)
+            if step.isFinished {
+                settled = true
+                break
+            }
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertGreaterThan(passthroughCount, 50_000)
+        XCTAssertGreaterThan(smoothImpulseCount, 40_000)
+        XCTAssertTrue(settled)
+        XCTAssertTrue(smooth.isIdle)
+        XCTAssertLessThan(elapsed, 0.5)
+    }
+
+    func testStressRapidSliderGammaLUT10kUpdates() {
+        var buildElapsed: CFAbsoluteTime = 0
+        for i in 0..<10_000 {
+            let brightness = 0.25 + Double(i % 76) * 0.01
+            let gamma = 0.70 + Double(i % 36) * 0.02
+            let kelvin = 2700.0 + Double((i * 50) % 6300)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let lut = ColorTemperatureMath.buildGammaLUT(
+                entries: 256,
+                brightness: brightness,
+                gamma: gamma,
+                kelvin: kelvin
+            )
+            buildElapsed += CFAbsoluteTimeGetCurrent() - t0
+            XCTAssertEqual(lut.red.count, 256)
+            XCTAssertEqual(lut.green.count, 256)
+            XCTAssertEqual(lut.blue.count, 256)
+            XCTAssertTrue(lut.red.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 })
+            XCTAssertTrue(lut.green.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 })
+            XCTAssertTrue(lut.blue.allSatisfy { $0.isFinite && $0 >= 0.0 && $0 <= 1.0 })
+        }
+        XCTAssertLessThan(buildElapsed, 0.5)
+    }
+
+    func testStressOverridePlistBuildAndInspect2kIterations() throws {
+        let resolutions = [
+            CustomLogicalResolution(width: 2560, height: 1440),
+            CustomLogicalResolution(width: 2048, height: 1152),
+            CustomLogicalResolution(width: 1920, height: 1080)
+        ]
+        let start = CFAbsoluteTimeGetCurrent()
+        for i in 0..<2_000 {
+            let data = try DisplayOverridePlistBuilder.buildPlistData(
+                vendorID: 0x1462,
+                productID: 0x3fa5 + UInt32(i % 5),
+                productName: "MSI MP275Q",
+                nativeWidth: 2560,
+                nativeHeight: 1440,
+                logicalResolutions: resolutions
+            )
+            let inspected = DisplayOverridePlistBuilder.inspectPlistData(data)
+            XCTAssertEqual(inspected?.isDeskBridgeManaged, true)
+            XCTAssertEqual(inspected?.logicalResolutions, resolutions)
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertLessThan(elapsed, 0.8)
     }
 
     func testStressSemanticVersionAndReleaseMatching() {

@@ -30,6 +30,8 @@ struct DisplayRefreshOption: Identifiable, Equatable, Hashable, Sendable {
 
 struct DisplayInfo: Identifiable, Equatable {
     let id: CGDirectDisplayID
+    let vendorID: UInt32
+    let modelID: UInt32
     let storageKey: String
     let name: String
     let isBuiltIn: Bool
@@ -51,11 +53,14 @@ struct DisplayInfo: Identifiable, Equatable {
     var ddcContrast: Double
     let refreshOptions: [DisplayRefreshOption]
     let hiDPIEvaluation: HiDPIEvaluation
-    var virtualHiDPIActive: Bool
-    var activeVirtualLogicalSize: String?
+    let overrideStatus: DisplayOverrideStatus
     var colorAdjustEnabled: Bool
     var colorTemperatureKelvin: Double
     var gammaAdjust: Double
+
+    var canRestoreNativeLoDPI: Bool {
+        !isBuiltIn && (isCurrentlyHiDPI || logicalWidth != nativePixelWidth || logicalHeight != nativePixelHeight)
+    }
 
     var resolutionSummary: String {
         let rateText = refreshRate > 0 ? String(format: " · %.0fHz", refreshRate.rounded()) : ""

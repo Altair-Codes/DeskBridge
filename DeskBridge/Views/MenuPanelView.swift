@@ -104,21 +104,15 @@ struct MenuPanelView: View {
                     .fixedSize()
                 }
 
-                HStack {
-                    Image(systemName: "sun.max.fill")
-                        .foregroundStyle(.secondary)
-                    Slider(
-                        value: Binding(
-                            get: { display.brightness },
-                            set: { state.setBrightness($0, for: display) }
-                        ),
-                        in: (display.brightnessMode == .software ? ColorTemperatureMath.minSoftwareBrightness : 0.0)...1.0
-                    )
-                    Text("\(Int((display.brightness * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
-                }
+                DebouncedDisplaySlider(
+                    externalValue: display.brightness,
+                    range: (display.brightnessMode == .software ? ColorTemperatureMath.minSoftwareBrightness : 0.0)...1.0,
+                    leadingIcon: "sun.max.fill",
+                    valueWidth: 36,
+                    formatText: { "\(Int(($0 * 100).rounded()))%" },
+                    onPreview: { state.previewBrightness($0, for: display) },
+                    onCommit: { state.setBrightness($0, for: display) }
+                )
 
                 HStack(spacing: 8) {
                     if !display.refreshOptions.isEmpty {
@@ -160,25 +154,35 @@ struct MenuPanelView: View {
     @ViewBuilder
     private func quickHiDPIControl(display: DisplayInfo, theme: ResolvedTheme) -> some View {
         switch display.hiDPIEvaluation.status {
-        case .alreadyActive:
-            DeskBridgeStatusBadge(text: "原生 HiDPI", tint: .teal, theme: theme)
-        case .nativeAvailable:
-            if let preset = display.hiDPIEvaluation.presets.first {
-                DeskBridgeActionButton("开启原生 HiDPI", theme: theme, role: .secondary) {
+        case .builtInRetina:
+            DeskBridgeStatusBadge(text: "原生 Retina", tint: .teal, theme: theme)
+        case .usableNativeActive:
+            HStack(spacing: 6) {
+                DeskBridgeStatusBadge(text: "原生 HiDPI", tint: .teal, theme: theme)
+                if display.canRestoreNativeLoDPI {
+                    DeskBridgeActionButton("恢复 LoDPI", theme: theme, role: .secondary) {
+                        state.restoreNativeLoDPI(for: display)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        case .usableNativeAvailable:
+            if let preset = display.hiDPIEvaluation.usableNativePresets.first {
+                DeskBridgeActionButton("开启 \(preset.logicalWidth)×\(preset.logicalHeight) HiDPI", theme: theme, role: .secondary) {
                     state.applyHiDPIPreset(preset, for: display)
                 }
                 .controlSize(.small)
             }
-        case .unsupported:
-            DeskBridgeActionButton(
-                display.virtualHiDPIActive ? "关闭 HiDPI" : "开启 HiDPI",
-                systemImage: display.virtualHiDPIActive ? "sparkles.rectangle.stack.fill" : "sparkles.rectangle.stack",
-                theme: theme,
-                role: display.virtualHiDPIActive ? .primary : .secondary
-            ) {
-                state.toggleDefaultVirtualHiDPI(for: display)
+        case .needsOverrideInjection:
+            if display.overrideStatus.isInstalledByDeskBridge {
+                DeskBridgeStatusBadge(text: "待重插/重启生效", tint: .orange, theme: theme)
+            } else {
+                DeskBridgeActionButton("去主控台开启 HiDPI…", theme: theme, role: .secondary) {
+                    state.selection = .displays
+                    onOpenSettings()
+                }
+                .controlSize(.small)
             }
-            .controlSize(.small)
         }
     }
 

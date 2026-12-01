@@ -27,6 +27,8 @@ enum SectionID: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class AppState {
+    static let memoryBudgetLimitMB: Double = 100.0
+
     var selection: SectionID? = .overview
     var devices: [KeyboardDevice] = []
     var displays: [DisplayInfo] = []
@@ -36,6 +38,7 @@ final class AppState {
     var configuration = Configuration()
     var errorMessage: String?
     var displayMessage: String?
+    var isApplyingDisplayAction = false
     var loginStatus = "未检查"
     var showingOnboarding = false
     var confirmingWindowsInSettings = false
@@ -73,8 +76,13 @@ final class AppState {
     @ObservationIgnored private var displayManager: DisplayManager?
     @ObservationIgnored private let mouseController = MouseScrollController()
     @ObservationIgnored private let updater = AppUpdater()
+    @ObservationIgnored private var pendingSaveWorkItem: DispatchWorkItem?
+    @ObservationIgnored private var loadingColorProfileDisplayIDs = Set<CGDirectDisplayID>()
 
     init() {
+        URLCache.shared.memoryCapacity = 0
+        URLCache.shared.diskCapacity = 0
+        URLCache.shared.removeAllCachedResponses()
         LegacyMigration.migrateWinlayDataIfNeeded()
 
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -99,9 +107,9 @@ final class AppState {
             }
         }
 
-        displayManager = DisplayManager { [weak self] in
+        displayManager = DisplayManager { [weak self] topologyChanged in
             Task { @MainActor in
-                self?.refreshDisplays(probeDDC: true)
+                self?.refreshDisplays(probeDDC: topologyChanged)
             }
         }
 
@@ -134,6 +142,10 @@ final class AppState {
 
     var resolvedTheme: ResolvedTheme {
         AppTheme.resolve(configuration.themePreference)
+    }
+
+    var isWithinMemoryBudget: Bool {
+        memoryFootprintMB < Self.memoryBudgetLimitMB
     }
 
     var selectedDevice: KeyboardDevice? {
@@ -212,8 +224,9 @@ final class AppState {
     }
 
     func trimMemoryCaches() {
-        colorProfilesByDisplay.removeAll()
-        runningApps.removeAll()
+        colorProfilesByDisplay.removeAll(keepingCapacity: false)
+        runningApps.removeAll(keepingCapacity: false)
+        URLCache.shared.removeAllCachedResponses()
         displayManager?.releaseNonEssentialCaches()
         sampleMemoryFootprint()
     }
@@ -237,6 +250,7 @@ final class AppState {
     }
 
     func prepareForTermination() -> Bool {
+        flushPendingSave()
         if hasRecovery {
             do {
                 try transaction.restore()
@@ -284,7 +298,9 @@ final class AppState {
                 self?.refreshDisplays(probeDDC: false)
             }
         }
-        displays = collected
+        if collected != displays {
+            displays = collected
+        }
         if let selectedDisplayID, collected.contains(where: { $0.id == selectedDisplayID }) {
             return
         }
@@ -459,27 +475,48 @@ final class AppState {
         }
     }
 
+    /// 拖动滑块期间实时预览亮度，不触发 `displays` 观测数组重建与磁盘写盘
+    func previewBrightness(_ value: Double, for display: DisplayInfo) {
+        guard let displayManager else { return }
+        let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        let updatedPref = displayManager.setBrightness(value, for: display, preference: currentPref)
+        if updatedPref != currentPref {
+            configuration.displayPreferences[display.storageKey] = updatedPref
+        }
+    }
+
     func setBrightness(_ value: Double, for display: DisplayInfo) {
         guard let displayManager else { return }
         let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
         let updatedPref = displayManager.setBrightness(value, for: display, preference: currentPref)
-        if let idx = displays.firstIndex(where: { $0.id == display.id }) {
+        if let idx = displays.firstIndex(where: { $0.id == display.id }),
+           abs(displays[idx].brightness - value) > 0.0005 {
             displays[idx].brightness = value
         }
         if updatedPref != currentPref {
             configuration.displayPreferences[display.storageKey] = updatedPref
-            saveConfiguration()
+            scheduleSaveConfiguration()
         }
+    }
+
+    /// 拖动滑块期间实时预览 DDC 硬件对比度，不触发主视图高频重建
+    func previewDDCContrast(_ value: Double, for display: DisplayInfo) {
+        displayManager?.setDDCContrast(value, for: display.id)
     }
 
     func setDDCContrast(_ value: Double, for display: DisplayInfo) {
         displayManager?.setDDCContrast(value, for: display.id)
-        if let idx = displays.firstIndex(where: { $0.id == display.id }) {
+        if let idx = displays.firstIndex(where: { $0.id == display.id }),
+           abs(displays[idx].ddcContrast - value) > 0.0005 {
             displays[idx].ddcContrast = value
         }
     }
 
     func setRefreshRate(_ rate: Double, for display: DisplayInfo) {
+        guard !isApplyingDisplayAction else { return }
+        isApplyingDisplayAction = true
+        defer { isApplyingDisplayAction = false }
+
         displayMessage = nil
         guard let displayManager else { return }
         if !displayManager.setRefreshRate(rate, for: display.id) {
@@ -489,10 +526,13 @@ final class AppState {
     }
 
     func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) {
+        guard !isApplyingDisplayAction else { return }
+        isApplyingDisplayAction = true
+        defer { isApplyingDisplayAction = false }
+
         displayMessage = nil
         guard let displayManager else { return }
-        do {
-            try displayManager.applyHiDPIPreset(preset, for: display)
+        if displayManager.applyHiDPIPreset(preset, for: display) {
             var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
             pref.hiDPIEnabled = true
             pref.preferredHiDPIWidth = preset.logicalWidth
@@ -500,45 +540,107 @@ final class AppState {
             configuration.displayPreferences[display.storageKey] = pref
             saveConfiguration()
             refreshDisplays(probeDDC: false)
-        } catch {
-            displayMessage = error.localizedDescription
+        } else {
+            displayMessage = "切换至 \(preset.logicalWidth) × \(preset.logicalHeight) HiDPI 失败，当前接口或刷新率下系统未开放该模式。"
         }
     }
 
-    func toggleDefaultVirtualHiDPI(for display: DisplayInfo) {
-        if display.virtualHiDPIActive {
-            disableVirtualHiDPI(for: display)
-            return
-        }
-        guard display.hiDPIEvaluation.needsVirtualDisplay else {
-            displayMessage = "该显示器已原生支持 HiDPI，无需开启虚拟屏。"
-            return
-        }
-        let pref = configuration.displayPreferences[display.storageKey]
-        let preferred = display.hiDPIEvaluation.presets.first {
-            $0.logicalWidth == pref?.preferredHiDPIWidth && $0.logicalHeight == pref?.preferredHiDPIHeight
-        } ?? display.hiDPIEvaluation.presets.first
-        guard let preset = preferred else {
-            displayMessage = "当前显示器没有可用的 HiDPI 档位。"
-            return
-        }
-        applyHiDPIPreset(preset, for: display)
-    }
+    func restoreNativeLoDPI(for display: DisplayInfo) {
+        guard !isApplyingDisplayAction else { return }
+        isApplyingDisplayAction = true
+        defer { isApplyingDisplayAction = false }
 
-    func disableVirtualHiDPI(for display: DisplayInfo) {
         displayMessage = nil
-        displayManager?.disableVirtualHiDPI(for: display.id)
+        guard let displayManager else { return }
+        if displayManager.restoreNativeLoDPI(for: display) {
+            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+            pref.hiDPIEnabled = false
+            configuration.displayPreferences[display.storageKey] = pref
+            saveConfiguration()
+            refreshDisplays(probeDDC: false)
+        } else {
+            displayMessage = "未能找到对应的原始 LoDPI 显示模式。"
+        }
+    }
+
+    func addCustomHiDPIResolution(width: Int, height: Int, for display: DisplayInfo) {
+        guard width >= 1280, height >= 720, width * 2 <= 7680, height * 2 <= 4320 else {
+            displayMessage = "自定义逻辑分辨率需在 1280×720 到 3840×2160 之间。"
+            return
+        }
+        let evenRes = CustomLogicalResolution(width: (width / 2) * 2, height: (height / 2) * 2)
         var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
-        pref.hiDPIEnabled = false
+        if !pref.customHiDPIResolutions.contains(evenRes) {
+            pref.customHiDPIResolutions.append(evenRes)
+            configuration.displayPreferences[display.storageKey] = pref
+            saveConfiguration()
+            refreshDisplays(probeDDC: false)
+        }
+        displayMessage = nil
+    }
+
+    func removeCustomHiDPIResolution(_ resolution: CustomLogicalResolution, for display: DisplayInfo) {
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        pref.customHiDPIResolutions.removeAll { $0 == resolution }
         configuration.displayPreferences[display.storageKey] = pref
         saveConfiguration()
         refreshDisplays(probeDDC: false)
     }
 
+    func installNativeHiDPI(for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        let resolutions = display.hiDPIEvaluation.recommendedOverrideResolutions
+        do {
+            try await displayManager.installNativeHiDPI(for: display, resolutions: resolutions)
+            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+            pref.hiDPIEnabled = true
+            configuration.displayPreferences[display.storageKey] = pref
+            saveConfiguration()
+            refreshDisplays(probeDDC: false)
+            displayMessage = "系统原生 HiDPI 配置已写入，请重新插拔显示器或重启 Mac 生效。"
+        } catch {
+            displayMessage = error.localizedDescription
+        }
+    }
+
+    func uninstallNativeHiDPI(for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        do {
+            try await displayManager.uninstallNativeHiDPI(for: display)
+            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+            pref.hiDPIEnabled = false
+            configuration.displayPreferences[display.storageKey] = pref
+            saveConfiguration()
+            refreshDisplays(probeDDC: false)
+            displayMessage = "已移除系统原生 HiDPI 注入并恢复默认，请重新插拔显示器或重启 Mac 生效。"
+        } catch {
+            displayMessage = error.localizedDescription
+        }
+    }
+
     func loadColorProfilesIfNeeded(for displayID: CGDirectDisplayID, force: Bool = false) {
-        guard let displayManager else { return }
         if !force, colorProfilesByDisplay[displayID] != nil { return }
-        colorProfilesByDisplay[displayID] = displayManager.loadColorProfiles(for: displayID)
+        guard !loadingColorProfileDisplayIDs.contains(displayID) else { return }
+        loadingColorProfileDisplayIDs.insert(displayID)
+
+        Task.detached(priority: .utility) { [weak self] in
+            let profiles = DisplayColorService.enumerateAvailableProfiles(for: displayID)
+            await MainActor.run {
+                guard let self else { return }
+                self.loadingColorProfileDisplayIDs.remove(displayID)
+                if self.isSettingsWindowOpen {
+                    self.colorProfilesByDisplay[displayID] = profiles
+                }
+            }
+        }
     }
 
     func selectColorProfile(_ profile: ColorProfileOption, for display: DisplayInfo) {
@@ -548,6 +650,18 @@ final class AppState {
             displayMessage = "应用色彩描述文件失败。"
         }
         loadColorProfilesIfNeeded(for: display.id, force: true)
+    }
+
+    /// 拖动色温/Gamma 滑块期间仅写入色彩查找表，不刷新观察状态也不写入磁盘
+    func previewColorAdjustment(
+        for display: DisplayInfo,
+        kelvin: Double? = nil,
+        gamma: Double? = nil
+    ) {
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        if let kelvin { pref.colorTemperatureKelvin = kelvin }
+        if let gamma { pref.gammaAdjust = gamma }
+        displayManager?.applyColorAdjustment(for: display, preference: pref)
     }
 
     func updateColorAdjustment(
@@ -561,7 +675,7 @@ final class AppState {
         if let kelvin { pref.colorTemperatureKelvin = kelvin }
         if let gamma { pref.gammaAdjust = gamma }
         configuration.displayPreferences[display.storageKey] = pref
-        saveConfiguration()
+        scheduleSaveConfiguration()
 
         if let idx = displays.firstIndex(where: { $0.id == display.id }) {
             displays[idx].colorAdjustEnabled = pref.colorAdjustEnabled
@@ -706,7 +820,27 @@ final class AppState {
         updateLoginStatus()
     }
 
+    private func scheduleSaveConfiguration(delay: TimeInterval = 0.4) {
+        guard configurationWritable else { return }
+        pendingSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pendingSaveWorkItem = nil
+            self?.saveConfiguration()
+        }
+        pendingSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func flushPendingSave() {
+        guard let pendingSaveWorkItem else { return }
+        pendingSaveWorkItem.cancel()
+        self.pendingSaveWorkItem = nil
+        saveConfiguration()
+    }
+
     private func saveConfiguration() {
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
         guard configurationWritable else { return }
         do {
             try store.save(configuration)

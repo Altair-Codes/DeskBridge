@@ -9,14 +9,17 @@ final class DisplayManager {
 
     private let ddcController = DDCController()
     private let colorService = DisplayColorService()
-    private let virtualHiDPIManager = VirtualHiDPIManager()
+    private let overrideService = NativeHiDPIOverrideService()
 
     private let canChangeBrightnessFn: DisplayServicesCanChangeFn?
     private let getBrightnessFn: DisplayServicesGetBrightnessFn?
     private let setBrightnessFn: DisplayServicesSetBrightnessFn?
 
-    private let onDisplaysChanged: @Sendable () -> Void
+    private let onDisplaysChanged: @Sendable (_ topologyChanged: Bool) -> Void
     private var reconfigDebounce: DispatchWorkItem?
+    private var lastOnlineDisplayIDs: Set<CGDirectDisplayID> = []
+    private var appliedColorSignature: [CGDirectDisplayID: String] = [:]
+
     private var cachedSoftwareBrightness: [CGDirectDisplayID: Double] = [:]
     private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
     private var ddcBrightnessCache: [CGDirectDisplayID: Double] = [:]
@@ -28,7 +31,7 @@ final class DisplayManager {
         manager.scheduleReconfigurationRefresh()
     }
 
-    init(onDisplaysChanged: @escaping @Sendable () -> Void) {
+    init(onDisplaysChanged: @escaping @Sendable (_ topologyChanged: Bool) -> Void) {
         self.onDisplaysChanged = onDisplaysChanged
         if let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) {
             canChangeBrightnessFn = unsafeBitCast(dlsym(handle, "DisplayServicesCanChangeBrightness"), to: DisplayServicesCanChangeFn?.self)
@@ -50,22 +53,34 @@ final class DisplayManager {
     private func scheduleReconfigurationRefresh() {
         reconfigDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.ddcController.invalidateCache()
-            self?.onDisplaysChanged()
+            guard let self else { return }
+            let currentSet = Set(self.fetchOnlineDisplayIDs())
+            let topologyChanged = (currentSet != self.lastOnlineDisplayIDs)
+            if topologyChanged {
+                self.ddcController.invalidateCache()
+                self.ddcSupportCache = self.ddcSupportCache.filter { currentSet.contains($0.key) }
+                self.appliedColorSignature = self.appliedColorSignature.filter { currentSet.contains($0.key) }
+            }
+            self.onDisplaysChanged(topologyChanged)
         }
         reconfigDebounce = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
-    func collectDisplays(preferences: [String: DisplayPreference], probeDDC: Bool, onDDCProbed: @escaping @Sendable (CGDirectDisplayID) -> Void) -> [DisplayInfo] {
+    private func fetchOnlineDisplayIDs() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
         var ids = [CGDirectDisplayID](repeating: 0, count: 16)
         guard CGGetOnlineDisplayList(16, &ids, &count) == .success else { return [] }
-        let onlineIDs = Array(ids.prefix(Int(count)))
-        virtualHiDPIManager.cleanupDisconnected(onlineDisplayIDs: Set(onlineIDs))
+        return Array(ids.prefix(Int(count)))
+    }
 
-        let virtualIDs = virtualHiDPIManager.managedVirtualDisplayIDs
-        let physicalIDs = onlineIDs.filter { !virtualIDs.contains($0) && CGDisplayVendorNumber($0) != 0x4442 }
+    func collectDisplays(
+        preferences: [String: DisplayPreference],
+        probeDDC: Bool,
+        onDDCProbed: @escaping @Sendable (CGDirectDisplayID) -> Void
+    ) -> [DisplayInfo] {
+        let physicalIDs = fetchOnlineDisplayIDs()
+        lastOnlineDisplayIDs = Set(physicalIDs)
 
         let screenNamesByID = Dictionary(
             uniqueKeysWithValues: NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, String)? in
@@ -117,22 +132,17 @@ final class DisplayManager {
                 nativePixelHeight: nativeSize.height,
                 currentMode: currentDescriptor,
                 availableModes: descriptors,
-                isBuiltIn: isBuiltIn
+                isBuiltIn: isBuiltIn,
+                customResolutions: pref.customHiDPIResolutions
             )
 
-            let activeVirtual = virtualHiDPIManager.activeInfo(for: displayID)
-            let isPhysicallyMirrored = (CGDisplayIsInMirrorSet(displayID) != 0) && (activeVirtual == nil)
+            let overrideStatus = isBuiltIn ? .notInstalled : overrideService.inspectStatus(vendorID: vendor, productID: model)
+            let isPhysicallyMirrored = CGDisplayIsInMirrorSet(displayID) != 0
             let arrangementRole = DisplayRoleClassifier.classify(
                 isMain: isMain,
                 isPhysicallyMirrored: isPhysicallyMirrored,
                 totalPhysicalDisplayCount: physicalIDs.count
             )
-            let logicalWidth = activeVirtual?.logicalWidth ?? currentDescriptor.logicalWidth
-            let logicalHeight = activeVirtual?.logicalHeight ?? currentDescriptor.logicalHeight
-            let backingWidth = activeVirtual.map { $0.logicalWidth * 2 } ?? currentDescriptor.pixelWidth
-            let backingHeight = activeVirtual.map { $0.logicalHeight * 2 } ?? currentDescriptor.pixelHeight
-            let refreshRate = activeVirtual?.refreshRate ?? currentDescriptor.refreshRate
-            let isCurrentlyHiDPI = activeVirtual != nil || currentDescriptor.isNativeHiDPI
 
             let refreshOptions = buildRefreshOptions(modes: allCGModes, currentMode: currentCGMode)
             let sizeMM = CGDisplayScreenSize(displayID)
@@ -150,6 +160,8 @@ final class DisplayManager {
 
             let info = DisplayInfo(
                 id: displayID,
+                vendorID: vendor,
+                modelID: model,
                 storageKey: storageKey,
                 name: name,
                 isBuiltIn: isBuiltIn,
@@ -158,35 +170,52 @@ final class DisplayManager {
                 arrangementRole: arrangementRole,
                 nativePixelWidth: nativeSize.width,
                 nativePixelHeight: nativeSize.height,
-                logicalWidth: logicalWidth,
-                logicalHeight: logicalHeight,
-                backingPixelWidth: backingWidth,
-                backingPixelHeight: backingHeight,
-                refreshRate: refreshRate,
+                logicalWidth: currentDescriptor.logicalWidth,
+                logicalHeight: currentDescriptor.logicalHeight,
+                backingPixelWidth: currentDescriptor.pixelWidth,
+                backingPixelHeight: currentDescriptor.pixelHeight,
+                refreshRate: currentDescriptor.refreshRate,
                 physicalSizeMM: sizeMM,
-                isCurrentlyHiDPI: isCurrentlyHiDPI,
+                isCurrentlyHiDPI: currentDescriptor.isNativeHiDPI,
                 brightnessMode: brightnessMode,
                 brightness: brightnessValue,
                 supportsDDCContrast: contrastState.supported,
                 ddcContrast: contrastState.value,
                 refreshOptions: refreshOptions,
                 hiDPIEvaluation: evaluation,
-                virtualHiDPIActive: activeVirtual != nil,
-                activeVirtualLogicalSize: activeVirtual.map { "\($0.logicalWidth) × \($0.logicalHeight)" },
+                overrideStatus: overrideStatus,
                 colorAdjustEnabled: pref.colorAdjustEnabled,
                 colorTemperatureKelvin: pref.colorTemperatureKelvin,
                 gammaAdjust: pref.gammaAdjust
             )
             displays.append(info)
 
-            if brightnessMode == .software || pref.colorAdjustEnabled {
-                let swBrightness = (brightnessMode == .software) ? brightnessValue : 1.0
+            // 仅在软件亮度或色温配置真正变化时写入一次 LUT，避免切换分辨率或重绘时反复触发色彩表重写。
+            let needsSoftwareLUT = (brightnessMode == .software && brightnessValue < 0.995) || pref.colorAdjustEnabled
+            let swBrightness = (brightnessMode == .software) ? brightnessValue : 1.0
+            let signature = makeColorSignature(
+                needsSoftwareLUT: needsSoftwareLUT,
+                softwareBrightness: swBrightness,
+                preference: pref
+            )
+            if needsSoftwareLUT {
+                if appliedColorSignature[displayID] != signature {
+                    appliedColorSignature[displayID] = signature
+                    colorService.applySoftwareAdjustments(
+                        displayID: displayID,
+                        softwareBrightness: swBrightness,
+                        colorAdjustEnabled: pref.colorAdjustEnabled,
+                        kelvin: pref.colorTemperatureKelvin,
+                        gamma: pref.gammaAdjust
+                    )
+                }
+            } else if appliedColorSignature.removeValue(forKey: displayID) != nil {
                 colorService.applySoftwareAdjustments(
                     displayID: displayID,
-                    softwareBrightness: swBrightness,
-                    colorAdjustEnabled: pref.colorAdjustEnabled,
-                    kelvin: pref.colorTemperatureKelvin,
-                    gamma: pref.gammaAdjust
+                    softwareBrightness: 1.0,
+                    colorAdjustEnabled: false,
+                    kelvin: ColorTemperatureMath.neutralKelvin,
+                    gamma: 1.0
                 )
             }
         }
@@ -212,6 +241,17 @@ final class DisplayManager {
         case .software:
             cachedSoftwareBrightness[display.id] = clamped
             updated.softwareBrightness = clamped
+            let needsLUT = clamped < 0.995 || updated.colorAdjustEnabled
+            let signature = makeColorSignature(
+                needsSoftwareLUT: needsLUT,
+                softwareBrightness: clamped,
+                preference: updated
+            )
+            if needsLUT {
+                appliedColorSignature[display.id] = signature
+            } else {
+                appliedColorSignature.removeValue(forKey: display.id)
+            }
             colorService.applySoftwareAdjustments(
                 displayID: display.id,
                 softwareBrightness: clamped,
@@ -231,23 +271,6 @@ final class DisplayManager {
     }
 
     func setRefreshRate(_ rate: Double, for displayID: CGDirectDisplayID) -> Bool {
-        if let active = virtualHiDPIManager.activeInfo(for: displayID) {
-            do {
-                try virtualHiDPIManager.enable(
-                    for: displayID,
-                    name: "Display",
-                    logicalWidth: active.logicalWidth,
-                    logicalHeight: active.logicalHeight,
-                    refreshRate: rate,
-                    physicalSizeMM: CGDisplayScreenSize(displayID),
-                    allowsVirtualDisplay: true
-                )
-                return true
-            } catch {
-                return false
-            }
-        }
-
         guard let currentMode = CGDisplayCopyDisplayMode(displayID) else { return false }
         let modes = copyAllModes(for: displayID)
         guard let target = modes
@@ -263,40 +286,60 @@ final class DisplayManager {
         return CGDisplaySetDisplayMode(displayID, target, nil) == .success
     }
 
-    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) throws {
-        switch preset.strategy {
-        case .nativeMode:
-            if virtualHiDPIManager.activeInfo(for: display.id) != nil {
-                virtualHiDPIManager.disable(for: display.id)
-            }
-            let modes = copyAllModes(for: display.id)
-            let matches = modes.filter {
-                $0.width == preset.logicalWidth &&
-                $0.height == preset.logicalHeight &&
-                $0.pixelWidth > $0.width
-            }
-            guard let chosen = matches.min(by: { abs($0.refreshRate - display.refreshRate) < abs($1.refreshRate - display.refreshRate) }) else {
-                throw VirtualHiDPIManager.VirtualHiDPIError.createFailed
-            }
-            let err = CGDisplaySetDisplayMode(display.id, chosen, nil)
-            if err != .success {
-                throw VirtualHiDPIManager.VirtualHiDPIError.mirrorFailed(err)
-            }
-        case .virtualMirror:
-            try virtualHiDPIManager.enable(
-                for: display.id,
-                name: display.name,
-                logicalWidth: preset.logicalWidth,
-                logicalHeight: preset.logicalHeight,
-                refreshRate: display.refreshRate,
-                physicalSizeMM: display.physicalSizeMM,
-                allowsVirtualDisplay: display.hiDPIEvaluation.needsVirtualDisplay
-            )
+    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) -> Bool {
+        let modes = copyAllModes(for: display.id)
+        let matches = modes.filter {
+            $0.width == preset.logicalWidth &&
+            $0.height == preset.logicalHeight &&
+            $0.pixelWidth > $0.width
         }
+        guard let chosen = matches.min(by: {
+            let d0 = abs($0.refreshRate - display.refreshRate)
+            let d1 = abs($1.refreshRate - display.refreshRate)
+            if abs(d0 - d1) < 0.5 {
+                return $0.refreshRate > $1.refreshRate
+            }
+            return d0 < d1
+        }) else {
+            return false
+        }
+        return CGDisplaySetDisplayMode(display.id, chosen, nil) == .success
     }
 
-    func disableVirtualHiDPI(for displayID: CGDirectDisplayID) {
-        virtualHiDPIManager.disable(for: displayID)
+    func restoreNativeLoDPI(for display: DisplayInfo) -> Bool {
+        let modes = copyAllModes(for: display.id)
+        let matches = modes.filter {
+            $0.width == display.nativePixelWidth &&
+            $0.height == display.nativePixelHeight &&
+            $0.pixelWidth == display.nativePixelWidth &&
+            $0.pixelHeight == display.nativePixelHeight
+        }
+        guard let chosen = matches.min(by: {
+            let d0 = abs($0.refreshRate - display.refreshRate)
+            let d1 = abs($1.refreshRate - display.refreshRate)
+            if abs(d0 - d1) < 0.5 {
+                return $0.refreshRate > $1.refreshRate
+            }
+            return d0 < d1
+        }) else {
+            return false
+        }
+        return CGDisplaySetDisplayMode(display.id, chosen, nil) == .success
+    }
+
+    func installNativeHiDPI(for display: DisplayInfo, resolutions: [CustomLogicalResolution]) async throws {
+        try await overrideService.installOverride(
+            vendorID: display.vendorID,
+            productID: display.modelID,
+            productName: display.name,
+            nativeWidth: display.nativePixelWidth,
+            nativeHeight: display.nativePixelHeight,
+            logicalResolutions: resolutions
+        )
+    }
+
+    func uninstallNativeHiDPI(for display: DisplayInfo) async throws {
+        try await overrideService.uninstallOverride(vendorID: display.vendorID, productID: display.modelID)
     }
 
     func loadColorProfiles(for displayID: CGDirectDisplayID) -> [ColorProfileOption] {
@@ -310,6 +353,18 @@ final class DisplayManager {
 
     func applyColorAdjustment(for display: DisplayInfo, preference: DisplayPreference) {
         let swBrightness = display.brightnessMode == .software ? display.brightness : 1.0
+        let needsLUT = (display.brightnessMode == .software && swBrightness < 0.995) || preference.colorAdjustEnabled
+        let signature = makeColorSignature(
+            needsSoftwareLUT: needsLUT,
+            softwareBrightness: swBrightness,
+            preference: preference
+        )
+        if needsLUT {
+            guard appliedColorSignature[display.id] != signature else { return }
+            appliedColorSignature[display.id] = signature
+        } else {
+            appliedColorSignature.removeValue(forKey: display.id)
+        }
         colorService.applySoftwareAdjustments(
             displayID: display.id,
             softwareBrightness: swBrightness,
@@ -321,6 +376,7 @@ final class DisplayManager {
 
     func resetColor(for display: DisplayInfo) {
         _ = colorService.resetProfileToFactory(for: display.id)
+        appliedColorSignature.removeValue(forKey: display.id)
         let swBrightness = display.brightnessMode == .software ? display.brightness : 1.0
         colorService.applySoftwareAdjustments(
             displayID: display.id,
@@ -332,12 +388,18 @@ final class DisplayManager {
     }
 
     func releaseNonEssentialCaches() {
-        // 仅保留活跃状态，非核心探测结果可在窗口再次打开时轻量按需刷新
-        ddcSupportCache = ddcSupportCache.filter { $0.value }
+        ddcController.cancelPendingWrites()
+    }
+
+    private func makeColorSignature(
+        needsSoftwareLUT: Bool,
+        softwareBrightness: Double,
+        preference: DisplayPreference
+    ) -> String {
+        "\(needsSoftwareLUT)-\(String(format: "%.3f", softwareBrightness))-\(preference.colorAdjustEnabled)-\(Int(preference.colorTemperatureKelvin))-\(String(format: "%.2f", preference.gammaAdjust))"
     }
 
     func shutdownCleanup() {
-        virtualHiDPIManager.disableAll()
         colorService.restoreAllColorAdjustments()
     }
 

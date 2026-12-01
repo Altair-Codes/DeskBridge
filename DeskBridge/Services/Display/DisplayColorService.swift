@@ -6,6 +6,10 @@ final class DisplayColorService {
     private var modifiedDisplays = Set<CGDirectDisplayID>()
 
     func availableProfiles(for displayID: CGDirectDisplayID) -> [ColorProfileOption] {
+        Self.enumerateAvailableProfiles(for: displayID)
+    }
+
+    static func enumerateAvailableProfiles(for displayID: CGDirectDisplayID) -> [ColorProfileOption] {
         let currentURL = currentProfileURL(for: displayID)
 
         final class Collector {
@@ -127,7 +131,7 @@ final class DisplayColorService {
         CGDisplayRestoreColorSyncSettings()
     }
 
-    private func currentProfileURL(for displayID: CGDirectDisplayID) -> URL? {
+    private static func currentProfileURL(for displayID: CGDirectDisplayID) -> URL? {
         let uuid = CGDisplayCreateUUIDFromDisplayID(displayID).takeRetainedValue()
         let deviceClass = kColorSyncDisplayDeviceClass.takeUnretainedValue()
         guard let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue() as? [String: Any] else {

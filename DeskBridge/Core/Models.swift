@@ -97,6 +97,17 @@ public enum ThemePreference: String, Codable, CaseIterable, Identifiable, Sendab
     }
 }
 
+public struct CustomLogicalResolution: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String { "\(width)x\(height)" }
+    public let width: Int
+    public let height: Int
+
+    public init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+}
+
 public struct DisplayPreference: Codable, Equatable, Sendable {
     public var softwareBrightness: Double
     public var colorTemperatureKelvin: Double
@@ -105,6 +116,7 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
     public var hiDPIEnabled: Bool
     public var preferredHiDPIWidth: Int?
     public var preferredHiDPIHeight: Int?
+    public var customHiDPIResolutions: [CustomLogicalResolution]
 
     public init(
         softwareBrightness: Double = 1.0,
@@ -113,7 +125,8 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         colorAdjustEnabled: Bool = false,
         hiDPIEnabled: Bool = false,
         preferredHiDPIWidth: Int? = nil,
-        preferredHiDPIHeight: Int? = nil
+        preferredHiDPIHeight: Int? = nil,
+        customHiDPIResolutions: [CustomLogicalResolution] = []
     ) {
         self.softwareBrightness = softwareBrightness
         self.colorTemperatureKelvin = colorTemperatureKelvin
@@ -122,6 +135,30 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         self.hiDPIEnabled = hiDPIEnabled
         self.preferredHiDPIWidth = preferredHiDPIWidth
         self.preferredHiDPIHeight = preferredHiDPIHeight
+        self.customHiDPIResolutions = customHiDPIResolutions
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case softwareBrightness
+        case colorTemperatureKelvin
+        case gammaAdjust
+        case colorAdjustEnabled
+        case hiDPIEnabled
+        case preferredHiDPIWidth
+        case preferredHiDPIHeight
+        case customHiDPIResolutions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        softwareBrightness = try container.decodeIfPresent(Double.self, forKey: .softwareBrightness) ?? 1.0
+        colorTemperatureKelvin = try container.decodeIfPresent(Double.self, forKey: .colorTemperatureKelvin) ?? 6500
+        gammaAdjust = try container.decodeIfPresent(Double.self, forKey: .gammaAdjust) ?? 1.0
+        colorAdjustEnabled = try container.decodeIfPresent(Bool.self, forKey: .colorAdjustEnabled) ?? false
+        hiDPIEnabled = try container.decodeIfPresent(Bool.self, forKey: .hiDPIEnabled) ?? false
+        preferredHiDPIWidth = try container.decodeIfPresent(Int.self, forKey: .preferredHiDPIWidth)
+        preferredHiDPIHeight = try container.decodeIfPresent(Int.self, forKey: .preferredHiDPIHeight)
+        customHiDPIResolutions = try container.decodeIfPresent([CustomLogicalResolution].self, forKey: .customHiDPIResolutions) ?? []
     }
 }
 
