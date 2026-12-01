@@ -61,12 +61,83 @@ final class AppUpdater {
         guard let http = response as? HTTPURLResponse else {
             throw UpdaterError.networkError("无效响应")
         }
+        if http.statusCode == 403 || http.statusCode == 429 {
+            let fallbackPayload = try await fetchLatestReleaseViaWebFallback(
+                owner: String(parts[0]),
+                repo: String(parts[1]),
+                currentVersion: currentVersion,
+                session: session
+            )
+            return AppUpdateCore.evaluate(currentVersionString: currentVersion, release: fallbackPayload)
+        }
         guard (200...299).contains(http.statusCode) else {
             throw UpdaterError.networkError("HTTP \(http.statusCode)")
         }
 
         let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
         return AppUpdateCore.evaluate(currentVersionString: currentVersion, release: payload)
+    }
+
+    private func fetchLatestReleaseViaWebFallback(
+        owner: String,
+        repo: String,
+        currentVersion: String,
+        session: URLSession
+    ) async throws -> GitHubReleasePayload {
+        struct WebLatestResponse: Decodable {
+            let tag_name: String?
+        }
+
+        guard let webURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/latest") else {
+            throw UpdaterError.invalidRepository
+        }
+
+        var webReq = URLRequest(url: webURL)
+        webReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        webReq.setValue("DeskBridge/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await session.data(for: webReq)
+        guard let http = response as? HTTPURLResponse else {
+            throw UpdaterError.networkError("无效响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw UpdaterError.networkError("HTTP \(http.statusCode)")
+        }
+
+        let decodedTag = (try? JSONDecoder().decode(WebLatestResponse.self, from: data))?.tag_name
+        let urlTag = http.url.flatMap { AppUpdateCore.parseTagName(fromReleaseURL: $0) }
+        guard let tagName = decodedTag ?? urlTag,
+              let basePayload = AppUpdateCore.makeFallbackPayload(owner: owner, repo: repo, tagName: tagName) else {
+            throw UpdaterError.networkError("无法解析最新版本标签")
+        }
+
+        guard let zipAsset = basePayload.assets.first else {
+            return basePayload
+        }
+
+        var headReq = URLRequest(url: zipAsset.browserDownloadURL)
+        headReq.httpMethod = "HEAD"
+        headReq.setValue("DeskBridge/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        if let (_, headResp) = try? await session.data(for: headReq),
+           let headHTTP = headResp as? HTTPURLResponse {
+            if (200...299).contains(headHTTP.statusCode) {
+                let len = headHTTP.expectedContentLength > 0 ? Int(headHTTP.expectedContentLength) : 0
+                return AppUpdateCore.makeFallbackPayload(owner: owner, repo: repo, tagName: tagName, zipSize: len) ?? basePayload
+            }
+            if headHTTP.statusCode == 404 {
+                return GitHubReleasePayload(
+                    tagName: basePayload.tagName,
+                    name: basePayload.name,
+                    body: basePayload.body,
+                    htmlURL: basePayload.htmlURL,
+                    publishedAt: nil,
+                    draft: false,
+                    prerelease: basePayload.prerelease,
+                    assets: []
+                )
+            }
+        }
+        return basePayload
     }
 
     func downloadAndStage(
@@ -199,6 +270,12 @@ final class AppUpdater {
             }
 
             func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+                if let http = downloadTask.response as? HTTPURLResponse,
+                   !(200...299).contains(http.statusCode) {
+                    continuation?.resume(throwing: UpdaterError.networkError("HTTP \(http.statusCode)"))
+                    continuation = nil
+                    return
+                }
                 do {
                     if FileManager.default.fileExists(atPath: destination.path) {
                         try FileManager.default.removeItem(at: destination)

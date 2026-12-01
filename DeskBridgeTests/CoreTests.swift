@@ -619,4 +619,23 @@ extension CoreTests {
         XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: "Redmi 27 NU", isBuiltIn: false, displayID: 3), "Redmi 27 NU")
         XCTAssertEqual(DisplayRoleClassifier.localizedDisplayName(rawName: " ", isBuiltIn: false, displayID: 9), "外接显示器 #9")
     }
+
+    func testFallbackWebReleaseTagParsingAndPayloadEvaluation() {
+        let releaseURL = URL(string: "https://github.com/Altair-Codes/DeskBridge/releases/tag/v1.0.2")!
+        XCTAssertEqual(AppUpdateCore.parseTagName(fromReleaseURL: releaseURL), "v1.0.2")
+        XCTAssertNil(AppUpdateCore.parseTagName(fromReleaseURL: URL(string: "https://github.com/Altair-Codes/DeskBridge/releases/latest")!))
+
+        let payload = AppUpdateCore.makeFallbackPayload(owner: "Altair-Codes", repo: "DeskBridge", tagName: "v1.0.2", zipSize: 3_304_835)
+        XCTAssertNotNil(payload)
+
+        if let payload,
+           case .updateAvailable(let info) = AppUpdateCore.evaluate(currentVersionString: "1.0.1", release: payload) {
+            XCTAssertEqual(info.tagName, "v1.0.2")
+            XCTAssertEqual(info.zipAsset.name, "DeskBridge-v1.0.2.zip")
+            XCTAssertEqual(info.zipAsset.browserDownloadURL.absoluteString, "https://github.com/Altair-Codes/DeskBridge/releases/download/v1.0.2/DeskBridge-v1.0.2.zip")
+            XCTAssertEqual(info.sha256Asset?.name, "DeskBridge-v1.0.2.zip.sha256")
+        } else {
+            XCTFail("Expected fallback payload to evaluate as updateAvailable")
+        }
+    }
 }

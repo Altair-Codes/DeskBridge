@@ -194,4 +194,52 @@ public enum AppUpdateCore {
         }
         return nil
     }
+
+    public static func parseTagName(fromReleaseURL url: URL) -> String? {
+        let components = url.pathComponents
+        guard let tagIndex = components.lastIndex(of: "tag"),
+              tagIndex + 1 < components.count else {
+            return nil
+        }
+        let rawTag = components[tagIndex + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTag.isEmpty, SemanticVersion(parsing: rawTag) != nil else {
+            return nil
+        }
+        return rawTag
+    }
+
+    public static func makeFallbackPayload(
+        owner: String,
+        repo: String,
+        tagName: String,
+        zipSize: Int = 0
+    ) -> GitHubReleasePayload? {
+        let trimmedTag = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SemanticVersion(parsing: trimmedTag) != nil,
+              let htmlURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/tag/\(trimmedTag)"),
+              let zipURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(trimmedTag)/DeskBridge-\(trimmedTag).zip"),
+              let shaURL = URL(string: "https://github.com/\(owner)/\(repo)/releases/download/\(trimmedTag)/DeskBridge-\(trimmedTag).zip.sha256") else {
+            return nil
+        }
+        let zipAsset = GitHubReleaseAsset(
+            name: "DeskBridge-\(trimmedTag).zip",
+            browserDownloadURL: zipURL,
+            size: max(0, zipSize)
+        )
+        let shaAsset = GitHubReleaseAsset(
+            name: "DeskBridge-\(trimmedTag).zip.sha256",
+            browserDownloadURL: shaURL,
+            size: 0
+        )
+        return GitHubReleasePayload(
+            tagName: trimmedTag,
+            name: "DeskBridge \(trimmedTag)",
+            body: "已通过 GitHub Release 页面通道检测到新版本 \(trimmedTag)，点击下方按钮即可校验 SHA-256 并热更新。",
+            htmlURL: htmlURL,
+            publishedAt: nil,
+            draft: false,
+            prerelease: trimmedTag.contains("-"),
+            assets: [zipAsset, shaAsset]
+        )
+    }
 }
