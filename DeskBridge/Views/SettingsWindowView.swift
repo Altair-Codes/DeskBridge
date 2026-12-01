@@ -3,17 +3,25 @@ import SwiftUI
 struct SettingsWindowView: View {
     @Environment(AppState.self) private var state
 
+    private let sidebarWidth: CGFloat = 176
+
     var body: some View {
         @Bindable var bindableState = state
         let theme = state.resolvedTheme
 
-        NavigationSplitView {
-            List(SectionID.allCases, selection: $bindableState.selection) { item in
-                Label(item.rawValue, systemImage: item.icon)
-                    .tag(item)
+        HStack(spacing: 0) {
+            HStack(spacing: 0) {
+                sidebarColumn(theme: theme)
+                    .frame(width: sidebarWidth)
+                Divider()
+                    .opacity(0.55)
             }
-            .navigationSplitViewColumnWidth(min: 145, ideal: 175)
-        } detail: {
+            .frame(width: state.isSidebarVisible ? sidebarWidth + 1 : 0, alignment: .trailing)
+            .clipped()
+            .opacity(state.isSidebarVisible ? 1 : 0)
+            .allowsHitTesting(state.isSidebarVisible)
+            .accessibilityHidden(!state.isSidebarVisible)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(alignment: .firstTextBaseline) {
@@ -50,9 +58,16 @@ struct SettingsWindowView: View {
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .geometryGroup()
             }
-            .background(theme == .classic ? Color(nsColor: .windowBackgroundColor) : .clear)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .clipped()
+        .background(
+            theme == .classic
+                ? Color(nsColor: .windowBackgroundColor)
+                : Color(nsColor: .windowBackgroundColor).opacity(0.96)
+        )
         .onAppear { state.setSettingsWindowOpen(true) }
         .onDisappear { state.setSettingsWindowOpen(false) }
         .sheet(isPresented: $bindableState.showingOnboarding) {
@@ -64,6 +79,42 @@ struct SettingsWindowView: View {
         } message: {
             Text("物理 Alt 将变为 Command，物理 Win 将变为 Option，Ctrl 保持 Control。可随时暂停并恢复。")
         }
+    }
+
+    private func sidebarColumn(theme: ResolvedTheme) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(SectionID.allCases) { item in
+                let isSelected = (state.selection ?? .overview) == item
+                Button {
+                    state.selection = item
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: item.icon)
+                            .font(.body.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? Color.white : Color.accentColor)
+                            .frame(width: 20, alignment: .center)
+                        Text(item.rawValue)
+                            .font(.body.weight(isSelected ? .medium : .regular))
+                            .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isSelected ? Color.accentColor : Color.clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .underPageBackgroundColor).opacity(theme == .liquidGlass ? 0.35 : 0.6))
     }
 
     private func onboardingSheet(theme: ResolvedTheme) -> some View {

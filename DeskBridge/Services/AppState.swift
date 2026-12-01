@@ -30,6 +30,7 @@ final class AppState {
     static let memoryBudgetLimitMB: Double = 100.0
 
     var selection: SectionID? = .overview
+    var isSidebarVisible = true
     var devices: [KeyboardDevice] = []
     var displays: [DisplayInfo] = []
     var selectedDisplayID: CGDirectDisplayID?

@@ -13,7 +13,9 @@ struct DeskBridgeApp: App {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate, NSToolbarDelegate {
+    private static let sidebarToggleItemID = NSToolbarItem.Identifier("com.songh.deskbridge.sidebarToggle")
+
     private let appState = AppState()
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
@@ -124,11 +126,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         window.isReleasedWhenClosed = false
         window.delegate = self
 
+        let toolbar = NSToolbar(identifier: "com.songh.deskbridge.settingsToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbar = toolbar
+
         let hosting = NSHostingController(
             rootView: SettingsWindowView()
                 .environment(appState)
-                .frame(minWidth: 760, minHeight: 520)
         )
+        // 禁用每帧向 NSWindow 反推 min/max/intrinsicContentSize，消除动画期间全树重复测量卡顿
+        hosting.sizingOptions = []
         window.contentViewController = hosting
 
         if let visibleFrame = (preferredScreen ?? NSScreen.main)?.visibleFrame {
@@ -154,5 +163,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         settingsWindow?.contentViewController = nil
         settingsWindow = nil
         appState.setSettingsWindowOpen(false)
+    }
+
+    @objc private func toggleSettingsSidebar(_ sender: AnyObject?) {
+        withAnimation(.snappy(duration: 0.20, extraBounce: 0)) {
+            appState.isSidebarVisible.toggle()
+        }
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Self.sidebarToggleItemID]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [Self.sidebarToggleItemID]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard itemIdentifier == Self.sidebarToggleItemID else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = "边栏"
+        item.paletteLabel = "切换边栏"
+        item.toolTip = "显示或隐藏边栏"
+        item.isNavigational = true
+        let button = NSButton(
+            image: NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "切换边栏") ?? NSImage(),
+            target: self,
+            action: #selector(toggleSettingsSidebar(_:))
+        )
+        button.bezelStyle = .toolbar
+        item.view = button
+        return item
     }
 }

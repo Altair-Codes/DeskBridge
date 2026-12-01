@@ -48,17 +48,35 @@ struct DeskBridgeCard<Content: View>: View {
 
     var body: some View {
         if theme == .liquidGlass {
-            if #available(macOS 26.0, *) {
-                content
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            } else {
-                classicCard
-            }
+            liquidSurfaceCard
         } else {
             classicCard
         }
+    }
+
+    /// 采用纯 GPU 矢量高光层替代大面积 `.glassEffect` 实时背景折射重采样，消除侧边栏伸缩及窗口缩放时的 5K 帧率骤降。
+    private var liquidSurfaceCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return content
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.76))
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.55),
+                            Color(nsColor: .separatorColor).opacity(0.38)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            )
+            .shadow(color: Color.black.opacity(0.035), radius: 6, x: 0, y: 2)
     }
 
     private var classicCard: some View {
@@ -129,18 +147,8 @@ struct DeskBridgeActionButton: View {
         }
 
         if theme == .liquidGlass {
-            if #available(macOS 26.0, *) {
-                switch role {
-                case .primary:
-                    Button(action: action) { label }
-                        .buttonStyle(.glassProminent)
-                case .secondary:
-                    Button(action: action) { label }
-                        .buttonStyle(.glass)
-                }
-            } else {
-                classicButton(label)
-            }
+            Button(action: action) { label }
+                .buttonStyle(DeskBridgeLiquidButtonStyle(role: role))
         } else {
             classicButton(label)
         }
@@ -156,6 +164,48 @@ struct DeskBridgeActionButton: View {
             Button(action: action) { label }
                 .buttonStyle(.bordered)
         }
+    }
+}
+
+private struct DeskBridgeLiquidButtonStyle: ButtonStyle {
+    @Environment(\.controlSize) private var controlSize
+    @Environment(\.isEnabled) private var isEnabled
+    let role: DeskBridgeActionButton.Role
+
+    func makeBody(configuration: ButtonStyleConfiguration) -> some View {
+        let isSmall = (controlSize == .small || controlSize == .mini)
+        let hPad: CGFloat = isSmall ? 10 : 13
+        let vPad: CGFloat = isSmall ? 4.5 : 6.5
+        let shape = Capsule(style: .continuous)
+
+        configuration.label
+            .font(isSmall ? .caption.weight(.medium) : .subheadline.weight(.medium))
+            .foregroundStyle(role == .primary ? Color.white : Color.primary)
+            .padding(.horizontal, hPad)
+            .padding(.vertical, vPad)
+            .background(
+                Group {
+                    if role == .primary {
+                        shape.fill(Color.accentColor.opacity(configuration.isPressed ? 0.84 : 1.0))
+                    } else {
+                        shape.fill(
+                            Color(nsColor: .controlBackgroundColor)
+                                .opacity(configuration.isPressed ? 0.95 : 0.82)
+                        )
+                    }
+                }
+            )
+            .overlay(
+                shape.strokeBorder(
+                    role == .primary
+                        ? Color.white.opacity(0.28)
+                        : Color(nsColor: .separatorColor).opacity(0.55),
+                    lineWidth: 0.85
+                )
+            )
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1.0)
+            .contentShape(shape)
     }
 }
 
