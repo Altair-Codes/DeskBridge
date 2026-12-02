@@ -157,19 +157,21 @@ struct MenuPanelView: View {
             DeskBridgeStatusBadge(text: "原生 Retina", tint: .teal, theme: theme)
         } else if display.isCurrentlyHiDPI {
             HStack(spacing: 6) {
-                DeskBridgeStatusBadge(text: display.virtualHiDPIActive ? "2× HiDPI" : "原生 HiDPI", tint: .teal, theme: theme)
+                DeskBridgeStatusBadge(text: "原生 HiDPI", tint: .teal, theme: theme)
                 if display.canRestoreNativeLoDPI {
                     DeskBridgeActionButton("恢复 LoDPI", theme: theme, role: .secondary) {
                         state.restoreNativeLoDPI(for: display)
                     }
                     .controlSize(.small)
+                    .disabled(state.isApplyingDisplayAction)
                 }
             }
-        } else if let preset = display.hiDPIEvaluation.displayablePresets.first {
-            DeskBridgeActionButton("开启 \(preset.logicalWidth)×\(preset.logicalHeight) HiDPI", theme: theme, role: .primary) {
-                state.applyHiDPIPreset(preset, for: display)
+        } else {
+            DeskBridgeActionButton("原分辨率开启 HiDPI", theme: theme, role: .primary) {
+                Task { await state.enableInPlaceNativeHiDPI(for: display) }
             }
             .controlSize(.small)
+            .disabled(state.isApplyingDisplayAction)
         }
     }
 

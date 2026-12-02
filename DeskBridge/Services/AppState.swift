@@ -520,10 +520,47 @@ final class AppState {
 
         displayMessage = nil
         guard let displayManager else { return }
-        if !displayManager.setRefreshRate(rate, for: display.id) {
+        if !displayManager.setRefreshRate(rate, for: display) {
             displayMessage = "切换刷新率未成功，显示器可能不支持该组合。"
         }
         refreshDisplays(probeDDC: false)
+    }
+
+    /// 保持用户原有分辨率不变（如 2560×1440），原地开启系统原生 2× HiDPI
+    func enableInPlaceNativeHiDPI(for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        do {
+            let msg = try await displayManager.enableInPlaceNativeHiDPI(for: display)
+            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+            pref.hiDPIEnabled = true
+            pref.preferredHiDPIWidth = display.inPlaceTargetWidth
+            pref.preferredHiDPIHeight = display.inPlaceTargetHeight
+            configuration.displayPreferences[display.storageKey] = pref
+            saveConfiguration()
+            refreshDisplays(probeDDC: false)
+            displayMessage = msg
+        } catch {
+            displayMessage = error.localizedDescription
+        }
+    }
+
+    func softReconnectAndActivateHiDPI(for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        do {
+            let msg = try await displayManager.softReconnectAndActivateInPlaceHiDPI(for: display)
+            refreshDisplays(probeDDC: false)
+            displayMessage = msg
+        } catch {
+            displayMessage = error.localizedDescription
+        }
     }
 
     func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) {
@@ -533,8 +570,7 @@ final class AppState {
 
         displayMessage = nil
         guard let displayManager else { return }
-        do {
-            try displayManager.applyHiDPIPreset(preset, for: display)
+        if displayManager.applyHiDPIPreset(preset, for: display) {
             var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
             pref.hiDPIEnabled = true
             pref.preferredHiDPIWidth = preset.logicalWidth
@@ -542,8 +578,8 @@ final class AppState {
             configuration.displayPreferences[display.storageKey] = pref
             saveConfiguration()
             refreshDisplays(probeDDC: false)
-        } catch {
-            displayMessage = error.localizedDescription
+        } else {
+            displayMessage = "切换至 \(preset.logicalWidth) × \(preset.logicalHeight) 原生 HiDPI 未成功，硬件带宽可能不支持该档位。"
         }
     }
 
@@ -561,13 +597,13 @@ final class AppState {
             saveConfiguration()
             refreshDisplays(probeDDC: false)
         } else {
-            displayMessage = "未能找到对应的原始 LoDPI 显示模式。"
+            displayMessage = "未能找到对应的原始 1× LoDPI 显示模式。"
         }
     }
 
     func addCustomHiDPIResolution(width: Int, height: Int, for display: DisplayInfo) {
-        guard width >= 1280, height >= 720, width * 2 <= 7680, height * 2 <= 4320 else {
-            displayMessage = "自定义逻辑分辨率需在 1280×720 到 3840×2160 之间。"
+        guard width >= 1280, height >= 720, width <= display.nativePixelWidth, height <= display.nativePixelHeight, width * 2 <= 7680, height * 2 <= 4320 else {
+            displayMessage = "自定义逻辑分辨率需在 1280×720 到面板物理分辨率（\(display.nativeSummary)）之间。"
             return
         }
         let evenRes = CustomLogicalResolution(width: (width / 2) * 2, height: (height / 2) * 2)
@@ -598,12 +634,14 @@ final class AppState {
         let resolutions = display.hiDPIEvaluation.recommendedOverrideResolutions
         do {
             try await displayManager.installNativeHiDPI(for: display, resolutions: resolutions)
-            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
-            pref.hiDPIEnabled = true
-            configuration.displayPreferences[display.storageKey] = pref
-            saveConfiguration()
-            refreshDisplays(probeDDC: false)
-            displayMessage = "系统原生 HiDPI 配置已写入，请重新插拔显示器或重启 Mac 生效。"
+            if display.canSoftReconnect {
+                let msg = try await displayManager.softReconnectAndActivateInPlaceHiDPI(for: display)
+                refreshDisplays(probeDDC: false)
+                displayMessage = msg
+            } else {
+                refreshDisplays(probeDDC: false)
+                displayMessage = "成对系统原生 HiDPI 配置已写入，请重新插拔一次显示器视频线（或注销重登）生效。"
+            }
         } catch {
             displayMessage = error.localizedDescription
         }
@@ -617,8 +655,12 @@ final class AppState {
 
         do {
             try await displayManager.uninstallNativeHiDPI(for: display)
+            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+            pref.hiDPIEnabled = false
+            configuration.displayPreferences[display.storageKey] = pref
+            saveConfiguration()
             refreshDisplays(probeDDC: false)
-            displayMessage = "已清理残留的系统 Override 注入文件。"
+            displayMessage = "已移除系统 Override 配置文件并恢复 1× LoDPI。"
         } catch {
             displayMessage = error.localizedDescription
         }

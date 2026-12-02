@@ -2,7 +2,8 @@ import SwiftUI
 
 struct DisplaySectionView: View {
     @Environment(AppState.self) private var state
-    @State private var showCustomResolutions = false
+    @State private var showScaledPresets = false
+    @State private var showAdvancedOverride = false
     @State private var customWidthText = ""
     @State private var customHeightText = ""
 
@@ -65,7 +66,7 @@ struct DisplaySectionView: View {
                         theme: theme
                     )
                     DeskBridgeStatusBadge(
-                        text: display.virtualHiDPIActive ? "2× HiDPI" : (display.isCurrentlyHiDPI ? "原生 HiDPI" : "LoDPI"),
+                        text: display.isCurrentlyHiDPI ? "原生 HiDPI" : "LoDPI",
                         tint: display.isCurrentlyHiDPI ? .teal : .orange,
                         theme: theme
                     )
@@ -142,144 +143,215 @@ struct DisplaySectionView: View {
         return DeskBridgeCard(theme: theme) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("HiDPI 清晰度增强")
+                    Text("原生 HiDPI 清晰度（保持原分辨率不变）")
                         .font(.headline)
                     Spacer()
                     hiDPIStatusBadge(display: display, theme: theme)
                 }
 
-                switch eval.status {
-                case .builtInRetina:
+                if display.isBuiltIn {
                     Text("内建 Retina 屏幕已原生运行在 HiDPI（渲染缓冲 \(display.backingPixelWidth) × \(display.backingPixelHeight)），系统单管线渲染无额外开销。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     if eval.usableNativePresets.count > 1 {
                         presetList(presets: eval.usableNativePresets, display: display, theme: theme)
                     }
-
-                case .usableNativeActive, .usableNativeAvailable:
-                    HStack {
-                        Text("当前显示器本身支持实用级原生 HiDPI 缩放（已自动隐藏过小的半倍档位），点击下方列表即可直接切换。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if display.canRestoreNativeLoDPI {
-                            DeskBridgeActionButton("恢复原始 LoDPI", theme: theme, role: .secondary) {
-                                state.restoreNativeLoDPI(for: display)
-                            }
-                            .controlSize(.small)
-                            .disabled(state.isApplyingDisplayAction)
-                        }
-                    }
-
-                    presetList(presets: eval.usableNativePresets, display: display, theme: theme)
-
-                case .needsOverrideInjection:
-                    HStack(alignment: .top, spacing: 12) {
-                        Text("当前显示器（\(display.nativeSummary)）受 Apple Silicon DCP 硬件缓冲上限限制无原生 2× 档位。点击下方列表即可通过硬件加速 2× 管线秒级开启 HiDPI（免密码、免插拔、免重启，自动锁定物理原生像素与刷新率）。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if display.canRestoreNativeLoDPI {
-                            DeskBridgeActionButton("恢复原始 LoDPI", theme: theme, role: .secondary) {
-                                state.restoreNativeLoDPI(for: display)
-                            }
-                            .controlSize(.small)
-                            .disabled(state.isApplyingDisplayAction)
-                        }
-                    }
-
-                    presetList(presets: eval.displayablePresets, display: display, theme: theme)
-                    customResolutionControls(display: display, theme: theme)
+                } else {
+                    externalInPlaceHiDPIControls(display: display, theme: theme)
                 }
+            }
+        }
+    }
 
-                if display.overrideStatus.isInstalledByDeskBridge {
-                    Divider()
-                    HStack(spacing: 10) {
-                        Label("检测到旧版写入的系统 Override 配置文件（Apple Silicon 下超原生缓冲静态配置不生效，可安全清理）。", systemImage: "wrench.and.screwdriver")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        DeskBridgeActionButton("清理残留注入文件", theme: theme, role: .secondary) {
-                            Task { await state.uninstallNativeHiDPI(for: display) }
+    @ViewBuilder
+    private func externalInPlaceHiDPIControls(display: DisplayInfo, theme: ResolvedTheme) -> some View {
+        let eval = display.hiDPIEvaluation
+
+        VStack(alignment: .leading, spacing: 12) {
+            if display.isCurrentlyHiDPI {
+                HStack(alignment: .center, spacing: 12) {
+                    Text("当前已在 \(display.logicalWidth) × \(display.logicalHeight) 分辨率下开启系统单管线原生 HiDPI（底层渲染缓冲 \(display.backingPixelWidth) × \(display.backingPixelHeight)），零虚拟屏、零鼠标偏移。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if display.logicalWidth != display.nativePixelWidth,
+                       let nativePreset = eval.usableNativePresets.first(where: \.isNativeResolutionMatch) {
+                        DeskBridgeActionButton("切回原分辨率 \(display.nativeSummary) HiDPI", theme: theme, role: .primary) {
+                            state.applyHiDPIPreset(nativePreset, for: display)
+                        }
+                        .controlSize(.small)
+                        .disabled(state.isApplyingDisplayAction)
+                    }
+                    if display.canRestoreNativeLoDPI {
+                        DeskBridgeActionButton("关闭 HiDPI（恢复 1× LoDPI）", theme: theme, role: .secondary) {
+                            state.restoreNativeLoDPI(for: display)
                         }
                         .controlSize(.small)
                         .disabled(state.isApplyingDisplayAction)
                     }
                 }
+            } else {
+                Text(inPlaceStatusDescription(for: display))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    DeskBridgeActionButton(
+                        inPlacePrimaryButtonTitle(for: display),
+                        systemImage: "sparkles",
+                        theme: theme,
+                        role: .primary
+                    ) {
+                        Task { await state.enableInPlaceNativeHiDPI(for: display) }
+                    }
+                    .disabled(state.isApplyingDisplayAction)
+
+                    if display.overrideStatus.isValidInstalled && display.canSoftReconnect && !eval.hasInPlaceHiDPIForCurrentResolution {
+                        DeskBridgeActionButton("软重连重载配置", theme: theme, role: .secondary) {
+                            Task { await state.softReconnectAndActivateHiDPI(for: display) }
+                        }
+                        .disabled(state.isApplyingDisplayAction)
+                    }
+                }
             }
+
+            // 4K/5K 屏默认展示标准原生缩放列表；2K/1080p/带鱼屏将改变视野大小的缩放档位默认收起，避免误触缩放
+            if !eval.usableNativePresets.isEmpty {
+                if display.nativePixelWidth >= 3840 {
+                    presetList(presets: eval.usableNativePresets, display: display, theme: theme)
+                } else {
+                    DisclosureGroup("其他可选缩放档位（会改变桌面视野大小，按需展开）", isExpanded: $showScaledPresets) {
+                        presetList(presets: eval.usableNativePresets, display: display, theme: theme)
+                            .padding(.top, 8)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            DisclosureGroup("高级 Override 配置与卸载管理", isExpanded: $showAdvancedOverride) {
+                advancedOverrideSection(display: display, theme: theme)
+                    .padding(.top, 8)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
+    }
+
+    private func inPlaceStatusDescription(for display: DisplayInfo) -> String {
+        let eval = display.hiDPIEvaluation
+        if eval.hasInPlaceHiDPIForCurrentResolution {
+            return "系统底层（SkyLight）已具备 \(display.inPlaceTargetSummary) 原生 2× HiDPI 档位。点击下方按钮即可在不放大、不缩小当前桌面的前提下直接开启 Retina 级清晰度。"
+        }
+        switch display.overrideStatus {
+        case .needsUpgrade:
+            return "检测到旧版写入的不完整配置文件（缺少 8 字节同尺寸缓冲伴随声明，导致热插拔无效）。点击下方按钮将自动覆盖修复，并在保持 \(display.inPlaceTargetSummary) 原分辨率不变的前提下开启原生 HiDPI。"
+        case .installedValid:
+            if display.canSoftReconnect {
+                return "系统成对 Override 配置已写入，点击下方按钮将自动软重连屏幕并在 \(display.inPlaceTargetSummary) 原分辨率下激活原生 HiDPI。"
+            }
+            return "系统成对 Override 配置已就绪。当前仅连接这一台屏幕，请重新插拔一次显示器视频线（或注销重登），随后点击按钮即可开启 \(display.inPlaceTargetSummary) 原生 HiDPI。"
+        case .notInstalled:
+            return "保持您当前的 \(display.inPlaceTargetSummary) 逻辑分辨率一像素不变，通过写入成对系统 Display Override + SkyLight 原生通道开启 2× 超采样清晰度（零虚拟屏、零镜像、不影响鼠标大小）。"
+        }
+    }
+
+    private func inPlacePrimaryButtonTitle(for display: DisplayInfo) -> String {
+        if state.isApplyingDisplayAction {
+            return "正在处理显示配置…"
+        }
+        if display.hiDPIEvaluation.hasInPlaceHiDPIForCurrentResolution {
+            return "保持 \(display.inPlaceTargetSummary) 原分辨率开启原生 HiDPI"
+        }
+        if display.overrideStatus == .needsUpgrade {
+            return "修复配置并开启 \(display.inPlaceTargetSummary) 原生 HiDPI"
+        }
+        return "一键解锁并开启 \(display.inPlaceTargetSummary) 原生 HiDPI"
     }
 
     @ViewBuilder
     private func hiDPIStatusBadge(display: DisplayInfo, theme: ResolvedTheme) -> some View {
-        switch display.hiDPIEvaluation.status {
-        case .builtInRetina:
+        if display.isBuiltIn {
             DeskBridgeStatusBadge(text: "内建 Retina", tint: .teal, theme: theme)
-        case .usableNativeActive:
+        } else if display.isCurrentlyHiDPI {
             DeskBridgeStatusBadge(text: "原生 HiDPI 运行中", tint: .teal, theme: theme)
-        case .usableNativeAvailable:
-            DeskBridgeStatusBadge(text: "可切换原生 HiDPI", tint: .blue, theme: theme)
-        case .needsOverrideInjection:
-            if display.virtualHiDPIActive {
-                DeskBridgeStatusBadge(text: "2× HiDPI 运行中", tint: .teal, theme: theme)
-            } else {
-                DeskBridgeStatusBadge(text: "点击列表秒级开启", tint: .blue, theme: theme)
-            }
+        } else if display.hiDPIEvaluation.hasInPlaceHiDPIForCurrentResolution {
+            DeskBridgeStatusBadge(text: "可直接无损开启", tint: .blue, theme: theme)
+        } else if display.overrideStatus == .needsUpgrade {
+            DeskBridgeStatusBadge(text: "旧配置待升级修复", tint: .orange, theme: theme)
+        } else if display.overrideStatus.isValidInstalled {
+            DeskBridgeStatusBadge(text: "已写入 · 待重连激活", tint: .orange, theme: theme)
+        } else {
+            DeskBridgeStatusBadge(text: "LoDPI · 可解锁原生 HiDPI", tint: .secondary, theme: theme)
         }
     }
 
     @ViewBuilder
-    private func customResolutionControls(display: DisplayInfo, theme: ResolvedTheme) -> some View {
+    private func advancedOverrideSection(display: DisplayInfo, theme: ResolvedTheme) -> some View {
         let customResolutions = state.configuration.displayPreferences[display.storageKey]?.customHiDPIResolutions ?? []
 
-        DisclosureGroup("自定义逻辑分辨率（可选）", isExpanded: $showCustomResolutions) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    TextField("宽（如 2304）", text: $customWidthText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
-                    Text("×")
-                        .foregroundStyle(.secondary)
-                    TextField("高（如 1296）", text: $customHeightText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 120)
-                    DeskBridgeActionButton("添加至列表", theme: theme, role: .secondary) {
-                        if let w = Int(customWidthText.trimmingCharacters(in: .whitespaces)),
-                           let h = Int(customHeightText.trimmingCharacters(in: .whitespaces)) {
-                            state.addCustomHiDPIResolution(width: w, height: h, for: display)
-                            customWidthText = ""
-                            customHeightText = ""
-                        }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("自定义逻辑分辨率")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("宽（如 2304）", text: $customWidthText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 110)
+                Text("×")
+                    .foregroundStyle(.secondary)
+                TextField("高（如 1296）", text: $customHeightText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 110)
+                DeskBridgeActionButton("添加", theme: theme, role: .secondary) {
+                    if let w = Int(customWidthText.trimmingCharacters(in: .whitespaces)),
+                       let h = Int(customHeightText.trimmingCharacters(in: .whitespaces)) {
+                        state.addCustomHiDPIResolution(width: w, height: h, for: display)
+                        customWidthText = ""
+                        customHeightText = ""
                     }
-                    .controlSize(.small)
                 }
+                .controlSize(.small)
+            }
 
-                if !customResolutions.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(customResolutions) { custom in
-                            HStack(spacing: 4) {
-                                Text("\(custom.width)×\(custom.height)")
-                                    .font(.caption.monospacedDigit())
-                                Button {
-                                    state.removeCustomHiDPIResolution(custom, for: display)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
+            if !customResolutions.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(customResolutions) { custom in
+                        HStack(spacing: 4) {
+                            Text("\(custom.width)×\(custom.height)")
+                                .font(.caption.monospacedDigit())
+                            Button {
+                                state.removeCustomHiDPIResolution(custom, for: display)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption2)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
                     }
                 }
             }
-            .padding(.top, 6)
+
+            HStack(spacing: 10) {
+                DeskBridgeActionButton("重写系统 Override 配置", theme: theme, role: .secondary) {
+                    Task { await state.installNativeHiDPI(for: display) }
+                }
+                .controlSize(.small)
+                .disabled(state.isApplyingDisplayAction)
+
+                if display.overrideStatus.hasAnyFileOnDisk {
+                    DeskBridgeActionButton("移除 Override 并恢复默认", theme: theme, role: .secondary) {
+                        Task { await state.uninstallNativeHiDPI(for: display) }
+                    }
+                    .controlSize(.small)
+                    .disabled(state.isApplyingDisplayAction)
+                }
+            }
         }
-        .font(.caption)
     }
 
     private func presetList(presets: [HiDPIPreset], display: DisplayInfo, theme: ResolvedTheme) -> some View {
@@ -299,7 +371,7 @@ struct DisplaySectionView: View {
                             .font(.subheadline.monospacedDigit().weight(isCurrent ? .semibold : .regular))
                             .foregroundStyle(.primary)
 
-                        Text(preset.isNativeResolutionMatch ? "原分辨率 2× HiDPI（推荐）" : "2× HiDPI")
+                        Text(preset.isNativeResolutionMatch ? "原分辨率原生 HiDPI（不缩放）" : "原生 HiDPI")
                             .font(.caption)
                             .foregroundStyle(preset.isNativeResolutionMatch ? Color.blue : Color.secondary)
 
@@ -312,7 +384,7 @@ struct DisplaySectionView: View {
                         if isCurrent {
                             DeskBridgeStatusBadge(text: "当前", tint: .blue, theme: theme)
                         } else {
-                            Text("立即切换")
+                            Text("切换")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 8)

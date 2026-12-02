@@ -47,20 +47,33 @@ struct DisplayInfo: Identifiable, Equatable {
     let refreshRate: Double
     let physicalSizeMM: CGSize
     let isCurrentlyHiDPI: Bool
+    let canSoftReconnect: Bool
     var brightnessMode: BrightnessControlMode
     var brightness: Double
     var supportsDDCContrast: Bool
     var ddcContrast: Double
     let refreshOptions: [DisplayRefreshOption]
     let hiDPIEvaluation: HiDPIEvaluation
-    let virtualHiDPIActive: Bool
     let overrideStatus: DisplayOverrideStatus
     var colorAdjustEnabled: Bool
     var colorTemperatureKelvin: Double
     var gammaAdjust: Double
 
+    /// 原地开启 HiDPI 时的目标逻辑分辨率（保持用户当前分辨率不变；若异常越界则回退物理原生分辨率）
+    var inPlaceTargetWidth: Int {
+        (logicalWidth >= 1280 && logicalWidth <= nativePixelWidth) ? logicalWidth : nativePixelWidth
+    }
+
+    var inPlaceTargetHeight: Int {
+        (logicalHeight >= 720 && logicalHeight <= nativePixelHeight) ? logicalHeight : nativePixelHeight
+    }
+
+    var inPlaceTargetSummary: String {
+        "\(inPlaceTargetWidth) × \(inPlaceTargetHeight)"
+    }
+
     var canRestoreNativeLoDPI: Bool {
-        !isBuiltIn && (isCurrentlyHiDPI || logicalWidth != nativePixelWidth || logicalHeight != nativePixelHeight)
+        !isBuiltIn && isCurrentlyHiDPI
     }
 
     var resolutionSummary: String {

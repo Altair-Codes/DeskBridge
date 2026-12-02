@@ -212,12 +212,30 @@ extension CoreTests {
         XCTAssertEqual(eval.status, .needsOverrideInjection)
         XCTAssertTrue(eval.needsOverrideInjection)
         XCTAssertTrue(eval.usableNativePresets.isEmpty)
+        XCTAssertFalse(eval.hasInPlaceHiDPIForCurrentResolution)
+        XCTAssertFalse(eval.hasNativeResolutionHiDPIAvailable)
         XCTAssertEqual(eval.recommendedOverrideResolutions.first, CustomLogicalResolution(width: 2560, height: 1440))
         XCTAssertTrue(eval.recommendedOverrideResolutions.contains(CustomLogicalResolution(width: 2304, height: 1296)))
-        XCTAssertEqual(eval.displayablePresets.map(\.logicalWidth), [2560, 2304, 2048, 1920, 1600])
-        XCTAssertEqual(eval.displayablePresets.first?.backingWidth, 5120)
-        XCTAssertEqual(eval.displayablePresets.first?.backingHeight, 2880)
-        XCTAssertEqual(eval.displayablePresets.first?.isNativeResolutionMatch, true)
+    }
+
+    func testSkyLightHiddenNativeResolutionHiDPIIsDetectedAsInPlaceAvailable() {
+        let currentLoDPI = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 144)
+        let skyLightHidden2x = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 144)
+        let eval = HiDPICalculator.evaluate(
+            nativePixelWidth: 2560,
+            nativePixelHeight: 1440,
+            currentMode: currentLoDPI,
+            availableModes: [currentLoDPI, skyLightHidden2x],
+            isBuiltIn: false
+        )
+        XCTAssertEqual(eval.status, .usableNativeAvailable)
+        XCTAssertTrue(eval.hasInPlaceHiDPIForCurrentResolution)
+        XCTAssertTrue(eval.hasNativeResolutionHiDPIAvailable)
+        let inPlace = eval.inPlacePreset(currentLogicalWidth: 2560, currentLogicalHeight: 1440, nativeWidth: 2560, nativeHeight: 1440)
+        XCTAssertEqual(inPlace?.logicalWidth, 2560)
+        XCTAssertEqual(inPlace?.logicalHeight, 1440)
+        XCTAssertEqual(inPlace?.backingWidth, 5120)
+        XCTAssertEqual(inPlace?.backingHeight, 2880)
     }
 
     func testNative4KMonitorRecognizes1080pHiDPIAsUsable() {
@@ -272,9 +290,40 @@ extension CoreTests {
             nativeHeight: 1440,
             logicalResolutions: resolutions
         )
-        let inspected = DisplayOverridePlistBuilder.inspectPlistData(data)
-        XCTAssertEqual(inspected?.isDeskBridgeManaged, true)
-        XCTAssertEqual(inspected?.logicalResolutions, resolutions)
+
+        let rawPlist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])
+        XCTAssertNil(rawPlist[DisplayOverridePlistBuilder.legacyManagedKey])
+        XCTAssertEqual(rawPlist["DisplayVendorID"] as? Int, 0x1462)
+        XCTAssertEqual(rawPlist["DisplayProductID"] as? Int, 0x3fa5)
+
+        let inspected = try XCTUnwrap(DisplayOverridePlistBuilder.inspectPlistData(data))
+        XCTAssertTrue(inspected.hasValidBackingCompanions)
+        XCTAssertFalse(inspected.hasLegacyCustomKey)
+        XCTAssertTrue(inspected.isReadyAndValid)
+        XCTAssertEqual(inspected.logicalResolutions, resolutions)
+
+        // 旧版 v1.0.2 错误格式（缺少同尺寸 8 字节 [5120, 2880] 伴随条目且带有 DeskBridgeManaged 键）必须被识别为待升级
+        var broken16 = Data()
+        for word: UInt32 in [5120, 2880, 0x0000_0001, 0x0020_0000] {
+            var be = word.bigEndian
+            withUnsafeBytes(of: &be) { broken16.append(contentsOf: $0) }
+        }
+        var broken8WrongLogical = Data()
+        for word: UInt32 in [2560, 1440] {
+            var be = word.bigEndian
+            withUnsafeBytes(of: &be) { broken8WrongLogical.append(contentsOf: $0) }
+        }
+        let brokenPlist: [String: Any] = [
+            "DisplayVendorID": 0x1462,
+            "DisplayProductID": 0x3fa5,
+            "DeskBridgeManaged": true,
+            "scale-resolutions": [broken16, broken8WrongLogical]
+        ]
+        let brokenData = try PropertyListSerialization.data(fromPropertyList: brokenPlist, format: .xml, options: 0)
+        let brokenInspected = try XCTUnwrap(DisplayOverridePlistBuilder.inspectPlistData(brokenData))
+        XCTAssertFalse(brokenInspected.hasValidBackingCompanions)
+        XCTAssertTrue(brokenInspected.hasLegacyCustomKey)
+        XCTAssertFalse(brokenInspected.isReadyAndValid)
     }
 
     func testColorTemperatureNeutralAndDirectionalGain() {
@@ -558,7 +607,7 @@ extension CoreTests {
                 logicalResolutions: resolutions
             )
             let inspected = DisplayOverridePlistBuilder.inspectPlistData(data)
-            XCTAssertEqual(inspected?.isDeskBridgeManaged, true)
+            XCTAssertEqual(inspected?.isReadyAndValid, true)
             XCTAssertEqual(inspected?.logicalResolutions, resolutions)
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - start

@@ -61,7 +61,7 @@ struct OverviewSectionView: View {
                             }
                             Spacer()
                             DeskBridgeStatusBadge(
-                                text: display.virtualHiDPIActive ? "2× HiDPI" : (display.isCurrentlyHiDPI ? "原生 HiDPI" : "LoDPI"),
+                                text: display.isCurrentlyHiDPI ? "原生 HiDPI" : "LoDPI",
                                 tint: display.isCurrentlyHiDPI ? .teal : .secondary,
                                 theme: theme
                             )

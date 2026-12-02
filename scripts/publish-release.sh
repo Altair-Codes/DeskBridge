@@ -47,9 +47,11 @@ echo "==> [4/4] 发布 GitHub Release ${TAG}..."
 NOTES="## DeskBridge ${TAG}
 
 ### 主要更新
-- **修复 Apple Silicon 下 2K / 1080p / 带鱼屏 HiDPI 不生效问题**：针对 macOS 热插拔不重载 Override 且 Apple Silicon DCP 硬件管线忽略超原生像素 \`scale-resolutions\` 的限制，恢复并升级硬件加速 2× 渲染管线（同时注册 2×/1× 缓冲并锁定物理面板原生像素与目标刷新率），点击列表即可秒级切换 \`2560×1440\`、\`2048×1152\`、\`1920×1080\` 等 2× HiDPI，免密码、免插拔、免重启；同时支持启动/唤醒/热插拔自动恢复与旧版残留 Override 一键清理。
-- **保留 4K/5K 原生单管线优先策略**：对本身已开放实用级原生 HiDPI 的高分显示器继续走系统单管线直切，零额外开销。
-- **低占用门禁校验**：稳态物理内存保持在 100 MB 以内，附带 \`DeskBridge-${TAG}.zip\`（应用内热更新包）与 \`DeskBridge-${TAG}.dmg\` 及各自 SHA-256 摘要文件。"
+- **BetterDisplay 同款原分辨率无损原生 HiDPI 引擎（零虚拟屏、零镜像、不改变原有分辨率）**：
+  - 彻底移除 \`CGVirtualDisplay\` 与 \`CGConfigureDisplayMirrorOfDisplay\` 硬件镜像方案及一切启动自动切屏逻辑，根绝鼠标缩小或焦点异常问题。
+  - 修复 \`DisplayOverridePlistBuilder\` 二进制编码：每条 16 字节 HiDPI 声明严格配对同尺寸 8 字节渲染缓冲声明（如 \`[5120, 2880]\`），自动识别并升级旧版不完整配置。
+  - 新增 \`SkyLightDisplayService\`：读取被公开 API 隐藏的原分辨率 \`2× HiDPI\` 模式（如 2K 屏 \`2560×1440 @ 2x\`），支持双屏安全软重连激活与 \`IOMobileFramebuffer\` 真实硬件像素识别，实现在原有分辨率一像素不变的前提下开启原生 Retina 清晰度。
+- **安装包与热更新**：附带 \`DeskBridge-${TAG}.zip\` 与 \`DeskBridge-${TAG}.dmg\` 及各自 SHA-256 校验文件。"
 
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   if gh release view "$TAG" >/dev/null 2>&1; then

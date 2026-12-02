@@ -1,0 +1,379 @@
+import CoreGraphics
+import Darwin
+import Foundation
+
+/// 封装 macOS `SkyLight.framework` 底层显示模式枚举、隐藏原分辨率 2× HiDPI 直切与免拔线软重连能力。
+/// 所有符号通过 `dlsym` 动态解析，缺失时安全降级，绝不崩溃。
+final class SkyLightDisplayService: @unchecked Sendable {
+    static let shared = SkyLightDisplayService()
+
+    struct SkyLightMode: Equatable, Sendable {
+        let modeNumber: Int32
+        let logicalWidth: Int
+        let logicalHeight: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let refreshRate: Double
+        let scale: Float
+
+        var isHiDPI: Bool {
+            abs(scale - 2.0) < 0.05 && pixelWidth > logicalWidth
+        }
+
+        var isLoDPI: Bool {
+            abs(scale - 1.0) < 0.05 && pixelWidth == logicalWidth
+        }
+
+        var descriptor: DisplayModeDescriptor {
+            DisplayModeDescriptor(
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                refreshRate: refreshRate
+            )
+        }
+    }
+
+    enum SoftReconnectError: LocalizedError {
+        case unsupported
+        case requiresAnotherOnlineDisplay
+        case failedToDisable(CGError)
+        case failedToComeBack(CGError)
+
+        var errorDescription: String? {
+            switch self {
+            case .unsupported:
+                return "当前系统版本不支持软件重连显示器，请重插一次视频线生效。"
+            case .requiresAnotherOnlineDisplay:
+                return "当前仅连接这一台屏幕，为防止黑屏未执行软件断连；请重插一次显示器视频线或注销重登生效。"
+            case .failedToDisable(let err):
+                return "软件重连断开阶段未成功（错误码：\(err.rawValue)），请手动重插视频线。"
+            case .failedToComeBack(let err):
+                return "显示器重连握手超时（错误码：\(err.rawValue)），请重插视频线恢复。"
+            }
+        }
+    }
+
+    private struct PendingReconnect: Codable, Equatable {
+        let displayID: UInt32
+        let vendorID: UInt32
+        let productID: UInt32
+    }
+
+    private typealias ConfigureEnabledFn = @convention(c) (CGDisplayConfigRef?, UInt32, Bool) -> Int32
+    private typealias DisplayListFn = @convention(c) (UInt32, UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?) -> Int32
+    private typealias ModeCountFn = @convention(c) (UInt32, UnsafeMutablePointer<Int32>?) -> Int32
+    private typealias ModeDescriptionFn = @convention(c) (UInt32, Int32, UnsafeMutableRawPointer?, Int32) -> Int32
+    private typealias ConfigureModeFn = @convention(c) (CGDisplayConfigRef?, UInt32, Int32) -> Int32
+
+    private static let descriptionByteLength = 212
+    private static let unusableModeFlag: UInt32 = 0x4000_0000
+
+    private let configureEnabledFn: ConfigureEnabledFn?
+    private let displayListFn: DisplayListFn?
+    private let modeCountFn: ModeCountFn?
+    private let modeDescriptionFn: ModeDescriptionFn?
+    private let configureModeFn: ConfigureModeFn?
+
+    private var pendingReconnectFileURL: URL {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return root.appendingPathComponent("DeskBridge/pending-reconnect.json")
+    }
+
+    private init() {
+        let handles: [UnsafeMutableRawPointer?] = [
+            dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+            dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
+        ]
+
+        func resolve<T>(_ names: [String], as type: T.Type) -> T? {
+            for name in names {
+                for handle in handles {
+                    guard let handle, let sym = dlsym(handle, name) else { continue }
+                    return unsafeBitCast(sym, to: type)
+                }
+            }
+            return nil
+        }
+
+        configureEnabledFn = resolve(["SLSConfigureDisplayEnabled", "CGSConfigureDisplayEnabled"], as: ConfigureEnabledFn.self)
+        displayListFn = resolve(["SLSGetDisplayList", "CGSGetDisplayList"], as: DisplayListFn.self)
+        modeCountFn = resolve(["CGSGetNumberOfDisplayModes", "SLSGetNumberOfDisplayModes"], as: ModeCountFn.self)
+        modeDescriptionFn = resolve(["CGSGetDisplayModeDescriptionOfLength", "SLSGetDisplayModeDescriptionOfLength"], as: ModeDescriptionFn.self)
+        configureModeFn = resolve(["CGSConfigureDisplayMode", "SLSConfigureDisplayMode"], as: ConfigureModeFn.self)
+    }
+
+    var canListAndConfigureModes: Bool {
+        modeCountFn != nil && modeDescriptionFn != nil && configureModeFn != nil
+    }
+
+    var canToggleDisplayConnection: Bool {
+        configureEnabledFn != nil && displayListFn != nil
+    }
+
+    /// 判断当前是否可安全执行软件热插拔重连（要求不是内屏，且至少有另一块真实可见屏幕在线，防止单屏黑屏）
+    func canSoftReconnect(displayID: CGDirectDisplayID) -> Bool {
+        guard canToggleDisplayConnection, CGDisplayIsBuiltin(displayID) == 0 else {
+            return false
+        }
+        return onlineDisplayIDs().contains { otherID in
+            guard otherID != displayID else { return false }
+            let vendor = CGDisplayVendorNumber(otherID)
+            return vendor != 0 && vendor <= 0xFFFF
+        }
+    }
+
+    /// 读取 SkyLight 完整桌面可用模式列表（含被 `CGDisplayCopyAllDisplayModes` 隐藏的原分辨率 2× HiDPI 模式）。
+    /// 通过 `validRefreshRatesHz` 过滤掉超出物理面板真实刷新率能力的合成条目（如 60Hz 面板上的 75Hz 合成项）。
+    func usableModes(
+        for displayID: CGDirectDisplayID,
+        validRefreshRatesHz: Set<Int> = []
+    ) -> [SkyLightMode] {
+        guard canListAndConfigureModes, let modeCountFn, let modeDescriptionFn else {
+            return []
+        }
+        var count: Int32 = 0
+        guard modeCountFn(displayID, &count) == 0, count > 0 else {
+            return []
+        }
+
+        var buffer = [UInt8](repeating: 0, count: Self.descriptionByteLength)
+        var modes: [SkyLightMode] = []
+        modes.reserveCapacity(Int(count))
+
+        for index in 0..<count {
+            let status = buffer.withUnsafeMutableBytes { rawPtr in
+                modeDescriptionFn(displayID, index, rawPtr.baseAddress, Int32(Self.descriptionByteLength))
+            }
+            guard status == 0, let decoded = Self.decodeMode(buffer) else { continue }
+            if !validRefreshRatesHz.isEmpty {
+                let hz = Int(decoded.refreshRate.rounded())
+                let matchesValidRate = validRefreshRatesHz.contains { abs($0 - hz) <= 1 }
+                guard matchesValidRate else { continue }
+            }
+            modes.append(decoded)
+        }
+        return modes
+    }
+
+    /// 根据当前 `CGDisplayMode.ioDisplayModeID` 查询 SkyLight 模式表，修正部分隐藏模式下 `CGDisplayMode` 未反映 2× 缩放比的情况
+    func activeSkyLightMode(for displayID: CGDirectDisplayID, ioDisplayModeID: Int32?) -> SkyLightMode? {
+        guard let ioDisplayModeID else { return nil }
+        return usableModes(for: displayID).first { $0.modeNumber == ioDisplayModeID }
+    }
+
+    /// 精确切换到指定逻辑分辨率与 HiDPI/LoDPI 状态的 SkyLight 模式（绝不改变目标逻辑分辨率）
+    func switchToMode(
+        displayID: CGDirectDisplayID,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        hiDPI: Bool,
+        preferredRefreshRate: Double,
+        validRefreshRatesHz: Set<Int>
+    ) -> Bool {
+        guard canListAndConfigureModes, let configureModeFn else { return false }
+        let candidates = usableModes(for: displayID, validRefreshRatesHz: validRefreshRatesHz).filter {
+            $0.logicalWidth == logicalWidth &&
+            $0.logicalHeight == logicalHeight &&
+            (hiDPI ? $0.isHiDPI : $0.isLoDPI)
+        }
+
+        guard let chosen = candidates.min(by: { lhs, rhs in
+            let d0 = abs(lhs.refreshRate - preferredRefreshRate)
+            let d1 = abs(rhs.refreshRate - preferredRefreshRate)
+            if abs(d0 - d1) <= 1.2 {
+                return lhs.refreshRate > rhs.refreshRate
+            }
+            return d0 < d1
+        }) else {
+            return false
+        }
+
+        // 安全硬校验：确保目标逻辑宽高与缩放状态 100% 匹配，杜绝误切高分 LoDPI 导致鼠标与界面缩小的风险
+        guard chosen.logicalWidth == logicalWidth,
+              chosen.logicalHeight == logicalHeight,
+              (hiDPI ? chosen.isHiDPI : chosen.isLoDPI) else {
+            return false
+        }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+            return false
+        }
+        let err = configureModeFn(cfg, displayID, chosen.modeNumber)
+        guard err == 0 else {
+            CGCancelDisplayConfiguration(cfg)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+    }
+
+    /// 软件热插拔重连外接显示器，使新写入的 Override Plist 立即被 WindowServer 重载而无需手拔线缆或重启
+    @discardableResult
+    func softReconnect(displayID: CGDirectDisplayID) async throws -> CGDirectDisplayID {
+        guard canToggleDisplayConnection else {
+            throw SoftReconnectError.unsupported
+        }
+        guard canSoftReconnect(displayID: displayID) else {
+            throw SoftReconnectError.requiresAnotherOnlineDisplay
+        }
+
+        let pending = PendingReconnect(
+            displayID: displayID,
+            vendorID: CGDisplayVendorNumber(displayID),
+            productID: CGDisplayModelNumber(displayID)
+        )
+        savePendingReconnects([pending])
+
+        let offErr = setDisplayEnabled(displayID: displayID, enabled: false)
+        let wentOffline = await waitUntil(timeoutSeconds: 5.0) {
+            !self.onlineDisplayIDs().contains(displayID)
+        }
+        guard wentOffline else {
+            clearPendingReconnects()
+            throw SoftReconnectError.failedToDisable(offErr)
+        }
+
+        try? await Task.sleep(for: .milliseconds(350))
+
+        let reconnectTargetID = resolveDisabledDisplayID(matching: pending)
+        let onErr = setDisplayEnabled(displayID: reconnectTargetID, enabled: true)
+        let cameBack = await waitUntil(timeoutSeconds: 8.0) {
+            self.findOnlineDisplayID(matching: pending) != nil
+        }
+        guard cameBack, let restoredID = findOnlineDisplayID(matching: pending) else {
+            throw SoftReconnectError.failedToComeBack(onErr)
+        }
+
+        clearPendingReconnects()
+        try? await Task.sleep(for: .milliseconds(300))
+        return restoredID
+    }
+
+    /// 启动时检查上次软重连是否因异常中断遗留未点亮的外接屏，若有则自动恢复点亮
+    func recoverStrandedDisplaysIfNeeded() async {
+        let stranded = loadPendingReconnects()
+        guard !stranded.isEmpty else { return }
+        for item in stranded where findOnlineDisplayID(matching: item) == nil {
+            let target = resolveDisabledDisplayID(matching: item)
+            _ = setDisplayEnabled(displayID: target, enabled: true)
+            _ = await waitUntil(timeoutSeconds: 6.0) {
+                self.findOnlineDisplayID(matching: item) != nil
+            }
+        }
+        clearPendingReconnects()
+    }
+
+    // MARK: - Private Helpers
+
+    private static func decodeMode(_ bytes: [UInt8]) -> SkyLightMode? {
+        guard bytes.count >= descriptionByteLength else { return nil }
+        return bytes.withUnsafeBytes { raw in
+            let number = Int32(bitPattern: raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+            let flags = raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+            let width = Int(raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
+            let height = Int(raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self))
+            let hz = Double(raw.loadUnaligned(fromByteOffset: 190, as: UInt16.self))
+            let scale = raw.loadUnaligned(fromByteOffset: 208, as: Float.self)
+
+            guard (flags & unusableModeFlag) == 0,
+                  width >= 640, width <= 16384,
+                  height >= 480, height <= 16384,
+                  hz > 0,
+                  (abs(scale - 1.0) < 0.05 || abs(scale - 2.0) < 0.05) else {
+                return nil
+            }
+
+            let factor = abs(scale - 2.0) < 0.05 ? 2 : 1
+            return SkyLightMode(
+                modeNumber: number,
+                logicalWidth: width,
+                logicalHeight: height,
+                pixelWidth: width * factor,
+                pixelHeight: height * factor,
+                refreshRate: hz,
+                scale: scale
+            )
+        }
+    }
+
+    private func setDisplayEnabled(displayID: CGDirectDisplayID, enabled: Bool) -> CGError {
+        guard let configureEnabledFn else { return .notImplemented }
+        var config: CGDisplayConfigRef?
+        let beginErr = CGBeginDisplayConfiguration(&config)
+        guard beginErr == .success, let cfg = config else { return beginErr }
+        let rawErr = configureEnabledFn(cfg, displayID, enabled)
+        let cgErr = CGError(rawValue: rawErr) ?? .failure
+        guard cgErr == .success else {
+            CGCancelDisplayConfiguration(cfg)
+            return cgErr
+        }
+        // 使用 .forSession 确保即便断电重启也不会永久禁用显示器
+        return CGCompleteDisplayConfiguration(cfg, .forSession)
+    }
+
+    private func onlineDisplayIDs() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    private func allSkyLightDisplayIDs() -> [CGDirectDisplayID] {
+        guard let displayListFn else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard displayListFn(UInt32(ids.count), &ids, &count) == 0 else { return [] }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    private func findOnlineDisplayID(matching pending: PendingReconnect) -> CGDirectDisplayID? {
+        let online = onlineDisplayIDs()
+        if online.contains(pending.displayID) {
+            return pending.displayID
+        }
+        return online.first {
+            CGDisplayVendorNumber($0) == pending.vendorID && CGDisplayModelNumber($0) == pending.productID
+        }
+    }
+
+    private func resolveDisabledDisplayID(matching pending: PendingReconnect) -> CGDirectDisplayID {
+        let all = allSkyLightDisplayIDs()
+        if all.contains(pending.displayID) {
+            return pending.displayID
+        }
+        let online = Set(onlineDisplayIDs())
+        return all.first {
+            !online.contains($0) &&
+            CGDisplayVendorNumber($0) == pending.vendorID &&
+            CGDisplayModelNumber($0) == pending.productID
+        } ?? pending.displayID
+    }
+
+    private func waitUntil(timeoutSeconds: TimeInterval, predicate: @escaping () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if predicate() { return true }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        return predicate()
+    }
+
+    private func loadPendingReconnects() -> [PendingReconnect] {
+        guard let data = try? Data(contentsOf: pendingReconnectFileURL) else { return [] }
+        return (try? JSONDecoder().decode([PendingReconnect].self, from: data)) ?? []
+    }
+
+    private func savePendingReconnects(_ items: [PendingReconnect]) {
+        let dir = pendingReconnectFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: pendingReconnectFileURL, options: .atomic)
+        }
+    }
+
+    private func clearPendingReconnects() {
+        try? FileManager.default.removeItem(at: pendingReconnectFileURL)
+    }
+}

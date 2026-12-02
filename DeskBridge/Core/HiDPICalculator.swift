@@ -5,9 +5,9 @@ public enum NativeHiDPIStatus: Equatable, Sendable {
     case builtInRetina
     /// 外接屏当前已经运行在实用的原生 HiDPI 模式下（非过小半倍档位）。
     case usableNativeActive
-    /// 外接屏当前处于 LoDPI，但系统模式中已有实用的原生 HiDPI 档位可直接切换。
+    /// 外接屏当前处于 LoDPI，但系统/SkyLight 模式表中已有实用的原生 HiDPI 档位可直接切换。
     case usableNativeAvailable
-    /// 仅有 LoDPI 或仅自带过小的半倍 HiDPI（例如 2K 屏只有 1280×720），需要注入系统原生 HiDPI 配置。
+    /// 仅有 LoDPI 或仅自带过小的半倍 HiDPI（例如 2K 屏只有 1280×720），需写入成对 Override 配置解锁。
     case needsOverrideInjection
 }
 
@@ -63,31 +63,44 @@ public struct HiDPIPreset: Identifiable, Equatable, Hashable, Sendable {
 public struct HiDPIEvaluation: Equatable, Sendable {
     public let status: NativeHiDPIStatus
     public let usableNativePresets: [HiDPIPreset]
-    public let synthesizedHiDPIPresets: [HiDPIPreset]
     public let recommendedOverrideResolutions: [CustomLogicalResolution]
     public let needsOverrideInjection: Bool
+    /// 当前逻辑分辨率是否已有可直接原地开启的 2× 原生 HiDPI 档位（不改变桌面大小）
+    public let hasInPlaceHiDPIForCurrentResolution: Bool
+    /// 原生面板物理分辨率（如 2560×1440）是否已有可直接开启的 2× 原生 HiDPI 档位
+    public let hasNativeResolutionHiDPIAvailable: Bool
 
-    /// 当前显示器可直接点击切换的 2× HiDPI 档位列表（原生可用时优先用原生，2K/1080p/带鱼屏自动提供硬件加速 2× 档位）。
-    public var displayablePresets: [HiDPIPreset] {
-        usableNativePresets.isEmpty ? synthesizedHiDPIPresets : usableNativePresets
+    /// 原分辨率（1:1 视野大小不变）对应的理想 HiDPI 档位；若当前已在其他逻辑分辨率且支持原地 2×，优先匹配当前分辨率
+    public func inPlacePreset(currentLogicalWidth: Int, currentLogicalHeight: Int, nativeWidth: Int, nativeHeight: Int) -> HiDPIPreset? {
+        if let exactCurrent = usableNativePresets.first(where: {
+            $0.logicalWidth == currentLogicalWidth && $0.logicalHeight == currentLogicalHeight
+        }) {
+            return exactCurrent
+        }
+        return usableNativePresets.first(where: {
+            $0.logicalWidth == nativeWidth && $0.logicalHeight == nativeHeight
+        })
     }
 
     public init(
         status: NativeHiDPIStatus,
         usableNativePresets: [HiDPIPreset],
-        synthesizedHiDPIPresets: [HiDPIPreset] = [],
         recommendedOverrideResolutions: [CustomLogicalResolution],
-        needsOverrideInjection: Bool
+        needsOverrideInjection: Bool,
+        hasInPlaceHiDPIForCurrentResolution: Bool = false,
+        hasNativeResolutionHiDPIAvailable: Bool = false
     ) {
         self.status = status
         self.usableNativePresets = usableNativePresets
-        self.synthesizedHiDPIPresets = synthesizedHiDPIPresets
         self.recommendedOverrideResolutions = recommendedOverrideResolutions
         self.needsOverrideInjection = needsOverrideInjection
+        self.hasInPlaceHiDPIForCurrentResolution = hasInPlaceHiDPIForCurrentResolution
+        self.hasNativeResolutionHiDPIAvailable = hasNativeResolutionHiDPIAvailable
     }
 }
 
 public enum HiDPICalculator {
+    /// Apple Silicon / macOS Override 支持最高 8K (7680×4320) 2× 帧缓冲
     private static let maxBackingWidth = 7680
     private static let maxBackingHeight = 4320
     private static let minLogicalWidth = 1280
@@ -112,28 +125,22 @@ public enum HiDPICalculator {
             nativePixelHeight: nativePixelHeight,
             customResolutions: customResolutions
         )
-        let synthesizedPresets = overrideResolutions.map { item in
-            let isNativeMatch = (item.width == nativePixelWidth && item.height == nativePixelHeight)
-            return HiDPIPreset(
-                logicalWidth: item.width,
-                logicalHeight: item.height,
-                backingWidth: item.width * 2,
-                backingHeight: item.height * 2,
-                scaleFactor: 2,
-                isNativeResolutionMatch: isNativeMatch,
-                label: isNativeMatch
-                    ? "\(item.width) × \(item.height)（原分辨率 2× HiDPI）"
-                    : "\(item.width) × \(item.height)（2× HiDPI）"
-            )
+
+        let hasInPlaceCurrent = usablePresets.contains {
+            $0.logicalWidth == currentMode.logicalWidth && $0.logicalHeight == currentMode.logicalHeight
+        }
+        let hasNativeMatch = usablePresets.contains {
+            $0.logicalWidth == nativePixelWidth && $0.logicalHeight == nativePixelHeight
         }
 
         if isBuiltIn {
             return HiDPIEvaluation(
                 status: .builtInRetina,
                 usableNativePresets: usablePresets,
-                synthesizedHiDPIPresets: [],
                 recommendedOverrideResolutions: [],
-                needsOverrideInjection: false
+                needsOverrideInjection: false,
+                hasInPlaceHiDPIForCurrentResolution: true,
+                hasNativeResolutionHiDPIAvailable: hasNativeMatch
             )
         }
 
@@ -141,9 +148,10 @@ public enum HiDPICalculator {
             return HiDPIEvaluation(
                 status: .usableNativeActive,
                 usableNativePresets: usablePresets,
-                synthesizedHiDPIPresets: synthesizedPresets,
                 recommendedOverrideResolutions: overrideResolutions,
-                needsOverrideInjection: false
+                needsOverrideInjection: false,
+                hasInPlaceHiDPIForCurrentResolution: true,
+                hasNativeResolutionHiDPIAvailable: hasNativeMatch
             )
         }
 
@@ -151,24 +159,23 @@ public enum HiDPICalculator {
             return HiDPIEvaluation(
                 status: .usableNativeAvailable,
                 usableNativePresets: usablePresets,
-                synthesizedHiDPIPresets: synthesizedPresets,
                 recommendedOverrideResolutions: overrideResolutions,
-                needsOverrideInjection: false
+                needsOverrideInjection: false,
+                hasInPlaceHiDPIForCurrentResolution: hasInPlaceCurrent,
+                hasNativeResolutionHiDPIAvailable: hasNativeMatch
             )
         }
 
         return HiDPIEvaluation(
             status: .needsOverrideInjection,
             usableNativePresets: [],
-            synthesizedHiDPIPresets: synthesizedPresets,
             recommendedOverrideResolutions: overrideResolutions,
-            needsOverrideInjection: true
+            needsOverrideInjection: true,
+            hasInPlaceHiDPIForCurrentResolution: false,
+            hasNativeResolutionHiDPIAvailable: false
         )
     }
 
-    /// 判断某模式是否为“实用原生 HiDPI”：
-    /// 排除 2K/1K 屏自带的“物理像素简单 ÷2”半倍档位（例如 2560×1440 屏上的 1280×720），
-    /// 仅认可：内建 Retina、超采样缓冲（backing > native）或 4K+ 屏的标准 HiDPI。
     public static func isUsableNativeHiDPI(
         mode: DisplayModeDescriptor,
         nativePixelWidth: Int,
@@ -178,14 +185,13 @@ public enum HiDPICalculator {
         guard mode.isNativeHiDPI else { return false }
         if isBuiltIn { return true }
 
-        // 真正的高分 4K/5K/6K 显示器（原生 ≥ 3840），其 1920×1080 及以上原生 HiDPI 是完全可用的
         if nativePixelWidth >= 3840 && mode.logicalWidth >= 1920 {
             return true
         }
 
-        // 对于 2K/1K/带鱼屏：只有系统具备高于物理面板的 2× 渲染缓冲（如 2560×1440 -> 5120×2880），
-        // 或逻辑宽度明显高于半分辨率（> native/2），才是真正可用的 HiDPI，过滤掉 1280×720 这种半倍大果粒档位。
-        return mode.pixelWidth > nativePixelWidth || mode.pixelHeight > nativePixelHeight || mode.logicalWidth > (nativePixelWidth / 2)
+        return mode.pixelWidth > nativePixelWidth
+            || mode.pixelHeight > nativePixelHeight
+            || mode.logicalWidth > (nativePixelWidth / 2)
     }
 
     public static func recommendedOverrideResolutions(
@@ -197,25 +203,33 @@ public enum HiDPICalculator {
         let aspect = Double(nativePixelWidth) / Double(nativePixelHeight)
         var candidates: [CustomLogicalResolution] = []
 
+        // 始终置顶原分辨率（2560×1440 / 1920×1080 / 3440×1440 等）及紧邻的准原生档位（兼容 16:10 面板纵向管道边界）
+        candidates.append(CustomLogicalResolution(width: nativePixelWidth, height: nativePixelHeight))
+
+        let nearNativeW = alignEven(Int((Double(nativePixelWidth) * 0.9875).rounded()))
+        let nearNativeH = alignEven(Int((Double(nativePixelHeight) * 0.9875).rounded()))
+        if nearNativeW < nativePixelWidth, nearNativeH < nativePixelHeight {
+            candidates.append(CustomLogicalResolution(width: nearNativeW, height: nearNativeH))
+        }
+
         if abs(aspect - (16.0 / 9.0)) <= 0.03 {
             if nativePixelWidth == 2560 && nativePixelHeight == 1440 {
-                candidates = [
-                    CustomLogicalResolution(width: 2560, height: 1440),
+                candidates.append(contentsOf: [
+                    CustomLogicalResolution(width: 2304, height: 1296),
                     CustomLogicalResolution(width: 2048, height: 1152),
                     CustomLogicalResolution(width: 1920, height: 1080),
                     CustomLogicalResolution(width: 1600, height: 900)
-                ]
+                ])
             } else if nativePixelWidth == 1920 && nativePixelHeight == 1080 {
-                candidates = [
-                    CustomLogicalResolution(width: 1920, height: 1080),
+                candidates.append(contentsOf: [
                     CustomLogicalResolution(width: 1600, height: 900),
                     CustomLogicalResolution(width: 1440, height: 810)
-                ]
+                ])
             }
         }
 
-        if candidates.isEmpty {
-            let scales: [Double] = [1.0, 0.85, 0.75]
+        if candidates.count <= 2 {
+            let scales: [Double] = [0.90, 0.85, 0.75]
             for scale in scales {
                 let w = alignEven(Int((Double(nativePixelWidth) * scale).rounded()))
                 let h = alignEven(Int((Double(nativePixelHeight) * scale).rounded()))
@@ -232,6 +246,8 @@ public enum HiDPICalculator {
             let h = alignEven(item.height)
             guard w >= minLogicalWidth,
                   h >= minLogicalHeight,
+                  w <= nativePixelWidth,
+                  h <= nativePixelHeight,
                   w * 2 <= maxBackingWidth,
                   h * 2 <= maxBackingHeight else {
                 continue
@@ -266,7 +282,12 @@ public enum HiDPICalculator {
             nativePixelHeight: nativePixelHeight,
             isBuiltIn: isBuiltIn
         ) {
-            guard mode.logicalWidth >= minLogicalWidth, mode.logicalHeight >= minLogicalHeight else { continue }
+            guard mode.logicalWidth >= minLogicalWidth,
+                  mode.logicalHeight >= minLogicalHeight,
+                  mode.logicalWidth <= nativePixelWidth,
+                  mode.logicalHeight <= nativePixelHeight else {
+                continue
+            }
             let aspect = Double(mode.logicalWidth) / Double(mode.logicalHeight)
             guard abs(aspect - targetAspect) / targetAspect <= 0.03 else { continue }
             let key = "\(mode.logicalWidth)x\(mode.logicalHeight)"
@@ -296,7 +317,7 @@ public enum HiDPICalculator {
                     scaleFactor: max(2, mode.pixelWidth / max(1, mode.logicalWidth)),
                     isNativeResolutionMatch: isNativeMatch,
                     label: isNativeMatch
-                        ? "\(mode.logicalWidth) × \(mode.logicalHeight)（原分辨率 HiDPI）"
+                        ? "\(mode.logicalWidth) × \(mode.logicalHeight)（原分辨率原生 HiDPI）"
                         : "\(mode.logicalWidth) × \(mode.logicalHeight)（原生 HiDPI）"
                 )
             }
