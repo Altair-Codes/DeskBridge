@@ -1,12 +1,33 @@
 import CoreGraphics
 import Foundation
 import IOKit
+import IOKit.graphics
+import IOKit.i2c
 
-/// Apple Silicon DDC/CI 控制器（基于动态解析的 IOAVService I2C 接口，不依赖私有链接符号）
+/// 跨架构 DDC/CI 控制器：
+/// - Apple Silicon：通过动态解析的 `DCPAVServiceProxy` + `IOAVService` I2C 接口通信；
+/// - Intel（含 AMD/Intel GPU 黑苹果）：通过 `IODisplayConnect` → `IOFramebuffer` → `IOFBGetI2CInterfaceCount` / `IOI2CSendRequest` 通信。
 final class DDCController {
     private typealias IOAVServiceCreateWithServiceFn = @convention(c) (CFAllocator?, io_service_t) -> Unmanaged<CFTypeRef>?
     private typealias IOAVServiceReadI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
     private typealias IOAVServiceWriteI2CFn = @convention(c) (CFTypeRef, UInt32, UInt32, UnsafeMutableRawPointer, UInt32) -> IOReturn
+
+    private final class RetainedIOObject {
+        let handle: io_object_t
+        init(taking handle: io_object_t) {
+            self.handle = handle
+        }
+        deinit {
+            if handle != 0 {
+                IOObjectRelease(handle)
+            }
+        }
+    }
+
+    private enum ResolvedBackend {
+        case appleSilicon(CFTypeRef)
+        case intelI2C(RetainedIOObject)
+    }
 
     private struct ServiceEntry {
         let avService: CFTypeRef
@@ -14,6 +35,13 @@ final class DDCController {
         let vendorID: UInt32?
         let serialNumber: UInt32?
         let productName: String?
+    }
+
+    private struct IntelI2CEntry {
+        let interface: RetainedIOObject
+        let productID: UInt32?
+        let vendorID: UInt32?
+        let serialNumber: UInt32?
     }
 
     static let vcpBrightness: UInt8 = 0x10
@@ -26,7 +54,7 @@ final class DDCController {
     private let readI2C: IOAVServiceReadI2CFn?
     private let writeI2C: IOAVServiceWriteI2CFn?
     private let ioQueue = DispatchQueue(label: "com.songh.deskbridge.ddc", qos: .utility)
-    private var cachedServices: [CGDirectDisplayID: CFTypeRef] = [:]
+    private var cachedServices: [CGDirectDisplayID: ResolvedBackend] = [:]
     private var pendingWrites: [String: DispatchWorkItem] = [:]
 
     init() {
@@ -42,7 +70,11 @@ final class DDCController {
     }
 
     var isAvailable: Bool {
-        createWithService != nil && readI2C != nil && writeI2C != nil
+        #if arch(x86_64)
+        return true
+        #else
+        return (createWithService != nil && readI2C != nil && writeI2C != nil)
+        #endif
     }
 
     func invalidateCache() {
@@ -95,9 +127,19 @@ final class DDCController {
     }
 
     private func readVCPSync(displayID: CGDirectDisplayID, code: UInt8) -> (current: UInt16, max: UInt16)? {
-        guard let readI2C, let writeI2C, let service = resolveService(for: displayID) else {
+        guard let backend = resolveBackend(for: displayID) else {
             return nil
         }
+        switch backend {
+        case .appleSilicon(let service):
+            return readVCPAppleSilicon(service: service, code: code)
+        case .intelI2C(let iface):
+            return readVCPIntelI2C(interface: iface.handle, code: code)
+        }
+    }
+
+    private func readVCPAppleSilicon(service: CFTypeRef, code: UInt8) -> (current: UInt16, max: UInt16)? {
+        guard let readI2C, let writeI2C else { return nil }
 
         var packet: [UInt8] = [0x82, 0x01, code, 0x00]
         packet[3] = checksum(chipWriteAddr: 0x6E, dataAddr: UInt8(Self.ddcDataAddress), payload: Array(packet[0..<3]))
@@ -124,12 +166,73 @@ final class DDCController {
                 continue
             }
 
-            // 标准 DDC/CI VCP 回复格式：[0x6E, 0x88, 0x02, resultCode(0=ok), vcpCode, type, maxHi, maxLo, curHi, curLo, checksum]
-            if reply[2] == 0x02, reply[3] == 0x00, reply[4] == code {
-                let maxVal = (UInt16(reply[6]) << 8) | UInt16(reply[7])
-                let curVal = (UInt16(reply[8]) << 8) | UInt16(reply[9])
-                if maxVal > 0 {
-                    return (current: min(curVal, maxVal), max: maxVal)
+            if let parsed = parseVCPReply(reply, expectedCode: code) {
+                return parsed
+            }
+            usleep(25_000)
+        }
+        return nil
+    }
+
+    private func readVCPIntelI2C(interface: io_service_t, code: UInt8) -> (current: UInt16, max: UInt16)? {
+        var connect: IOI2CConnectRef?
+        guard IOI2CInterfaceOpen(interface, 0, &connect) == KERN_SUCCESS, let connect else {
+            return nil
+        }
+        defer { IOI2CInterfaceClose(connect, 0) }
+
+        var sendBuf: [UInt8] = [0x51, 0x82, 0x01, code, 0x00]
+        sendBuf[4] = checksum(chipWriteAddr: 0x6E, dataAddr: UInt8(Self.ddcDataAddress), payload: Array(sendBuf[1..<4]))
+
+        for _ in 0..<3 {
+            var reply = [UInt8](repeating: 0, count: 12)
+            var req = IOI2CRequest()
+            req.commFlags = 0
+            req.sendAddress = 0x6E
+            req.sendTransactionType = IOOptionBits(kIOI2CSimpleTransactionType)
+            req.sendBytes = UInt32(sendBuf.count)
+            req.replyAddress = 0x6F
+            req.replyTransactionType = IOOptionBits(kIOI2CDDCciReplyTransactionType)
+            req.replyBytes = UInt32(reply.count)
+            req.minReplyDelay = 40_000_000
+
+            let kr = sendBuf.withUnsafeMutableBytes { sPtr in
+                reply.withUnsafeMutableBytes { rPtr in
+                    req.sendBuffer = vm_address_t(bitPattern: sPtr.baseAddress)
+                    req.replyBuffer = vm_address_t(bitPattern: rPtr.baseAddress)
+                    return IOI2CSendRequest(connect, 0, &req)
+                }
+            }
+            if kr == KERN_SUCCESS, req.result == KERN_SUCCESS, let parsed = parseVCPReply(reply, expectedCode: code) {
+                return parsed
+            }
+
+            // 部分显卡/显示器需要拆分 Simple Write 与 Simple Read 两次独立事务
+            var writeReq = IOI2CRequest()
+            writeReq.commFlags = 0
+            writeReq.sendAddress = 0x6E
+            writeReq.sendTransactionType = IOOptionBits(kIOI2CSimpleTransactionType)
+            writeReq.sendBytes = UInt32(sendBuf.count)
+            writeReq.replyTransactionType = IOOptionBits(kIOI2CNoTransactionType)
+            let writeKR = sendBuf.withUnsafeMutableBytes { sPtr in
+                writeReq.sendBuffer = vm_address_t(bitPattern: sPtr.baseAddress)
+                return IOI2CSendRequest(connect, 0, &writeReq)
+            }
+            if writeKR == KERN_SUCCESS, writeReq.result == KERN_SUCCESS {
+                usleep(40_000)
+                reply = [UInt8](repeating: 0, count: 12)
+                var readReq = IOI2CRequest()
+                readReq.commFlags = 0
+                readReq.sendTransactionType = IOOptionBits(kIOI2CNoTransactionType)
+                readReq.replyAddress = 0x6F
+                readReq.replyTransactionType = IOOptionBits(kIOI2CSimpleTransactionType)
+                readReq.replyBytes = UInt32(reply.count)
+                let readKR = reply.withUnsafeMutableBytes { rPtr in
+                    readReq.replyBuffer = vm_address_t(bitPattern: rPtr.baseAddress)
+                    return IOI2CSendRequest(connect, 0, &readReq)
+                }
+                if readKR == KERN_SUCCESS, readReq.result == KERN_SUCCESS, let parsed = parseVCPReply(reply, expectedCode: code) {
+                    return parsed
                 }
             }
             usleep(25_000)
@@ -137,11 +240,32 @@ final class DDCController {
         return nil
     }
 
+    private func parseVCPReply(_ reply: [UInt8], expectedCode code: UInt8) -> (current: UInt16, max: UInt16)? {
+        // 标准 DDC/CI VCP 回复格式：[0x6E, 0x88, 0x02, resultCode(0=ok), vcpCode, type, maxHi, maxLo, curHi, curLo, checksum]
+        guard reply.count >= 10, reply[2] == 0x02, reply[3] == 0x00, reply[4] == code else {
+            return nil
+        }
+        let maxVal = (UInt16(reply[6]) << 8) | UInt16(reply[7])
+        let curVal = (UInt16(reply[8]) << 8) | UInt16(reply[9])
+        guard maxVal > 0 else { return nil }
+        return (current: min(curVal, maxVal), max: maxVal)
+    }
+
     @discardableResult
     private func writeVCPSync(displayID: CGDirectDisplayID, code: UInt8, value: UInt16) -> Bool {
-        guard let writeI2C, let service = resolveService(for: displayID) else {
+        guard let backend = resolveBackend(for: displayID) else {
             return false
         }
+        switch backend {
+        case .appleSilicon(let service):
+            return writeVCPAppleSilicon(service: service, code: code, value: value)
+        case .intelI2C(let iface):
+            return writeVCPIntelI2C(interface: iface.handle, code: code, value: value)
+        }
+    }
+
+    private func writeVCPAppleSilicon(service: CFTypeRef, code: UInt8, value: UInt16) -> Bool {
+        guard let writeI2C else { return false }
         let hi = UInt8((value >> 8) & 0xFF)
         let lo = UInt8(value & 0xFF)
         var packet: [UInt8] = [0x84, 0x03, code, hi, lo, 0x00]
@@ -163,6 +287,41 @@ final class DDCController {
         return succeeded
     }
 
+    private func writeVCPIntelI2C(interface: io_service_t, code: UInt8, value: UInt16) -> Bool {
+        var connect: IOI2CConnectRef?
+        guard IOI2CInterfaceOpen(interface, 0, &connect) == KERN_SUCCESS, let connect else {
+            return false
+        }
+        defer { IOI2CInterfaceClose(connect, 0) }
+
+        let hi = UInt8((value >> 8) & 0xFF)
+        let lo = UInt8(value & 0xFF)
+        var sendBuf: [UInt8] = [0x51, 0x84, 0x03, code, hi, lo, 0x00]
+        sendBuf[6] = checksum(chipWriteAddr: 0x6E, dataAddr: UInt8(Self.ddcDataAddress), payload: Array(sendBuf[1..<6]))
+
+        var succeeded = false
+        for attempt in 0..<2 {
+            var req = IOI2CRequest()
+            req.commFlags = 0
+            req.sendAddress = 0x6E
+            req.sendTransactionType = IOOptionBits(kIOI2CSimpleTransactionType)
+            req.sendBytes = UInt32(sendBuf.count)
+            req.replyTransactionType = IOOptionBits(kIOI2CNoTransactionType)
+
+            let kr = sendBuf.withUnsafeMutableBytes { sPtr in
+                req.sendBuffer = vm_address_t(bitPattern: sPtr.baseAddress)
+                return IOI2CSendRequest(connect, 0, &req)
+            }
+            if kr == KERN_SUCCESS, req.result == KERN_SUCCESS {
+                succeeded = true
+            }
+            if attempt == 0 {
+                usleep(10_000)
+            }
+        }
+        return succeeded
+    }
+
     private func checksum(chipWriteAddr: UInt8, dataAddr: UInt8, payload: [UInt8]) -> UInt8 {
         var value = chipWriteAddr ^ dataAddr
         for byte in payload {
@@ -171,12 +330,27 @@ final class DDCController {
         return value
     }
 
-    private func resolveService(for displayID: CGDirectDisplayID) -> CFTypeRef? {
+    private func resolveBackend(for displayID: CGDirectDisplayID) -> ResolvedBackend? {
         if let cached = cachedServices[displayID] {
             return cached
         }
         guard CGDisplayIsBuiltin(displayID) == 0 else { return nil }
 
+        if let avService = resolveAppleSiliconService(for: displayID) {
+            let backend = ResolvedBackend.appleSilicon(avService)
+            cachedServices[displayID] = backend
+            return backend
+        }
+
+        if let i2cInterface = resolveIntelI2CInterface(for: displayID) {
+            let backend = ResolvedBackend.intelI2C(i2cInterface)
+            cachedServices[displayID] = backend
+            return backend
+        }
+        return nil
+    }
+
+    private func resolveAppleSiliconService(for displayID: CGDirectDisplayID) -> CFTypeRef? {
         let entries = discoverExternalAVServices()
         guard !entries.isEmpty else { return nil }
 
@@ -190,23 +364,91 @@ final class DDCController {
             (entry.vendorID == nil || entry.vendorID == targetVendor) &&
             (targetSerial == 0 || entry.serialNumber == nil || entry.serialNumber == 0 || entry.serialNumber == targetSerial)
         }) {
-            cachedServices[displayID] = exact.avService
             return exact.avService
         }
 
         // 2. 仅有一个外接屏且仅有一个外部 DCPAVServiceProxy 时安全回退
-        var onlineCount: UInt32 = 0
-        var online = [CGDirectDisplayID](repeating: 0, count: 16)
-        if CGGetOnlineDisplayList(16, &online, &onlineCount) == .success {
-            let externalOnline = online.prefix(Int(onlineCount)).filter {
-                CGDisplayIsBuiltin($0) == 0 && CGDisplayVendorNumber($0) != 0x4442
-            }
-            if externalOnline.count == 1, entries.count == 1 {
-                cachedServices[displayID] = entries[0].avService
-                return entries[0].avService
-            }
+        if countExternalOnlineDisplays() == 1, entries.count == 1 {
+            return entries[0].avService
         }
         return nil
+    }
+
+    private func resolveIntelI2CInterface(for displayID: CGDirectDisplayID) -> RetainedIOObject? {
+        let entries = discoverIntelI2CEntries()
+        guard !entries.isEmpty else { return nil }
+
+        let targetVendor = CGDisplayVendorNumber(displayID)
+        let targetModel = CGDisplayModelNumber(displayID)
+        let targetSerial = CGDisplaySerialNumber(displayID)
+
+        if let exact = entries.first(where: { entry in
+            entry.productID == targetModel &&
+            (entry.vendorID == nil || entry.vendorID == targetVendor) &&
+            (targetSerial == 0 || entry.serialNumber == nil || entry.serialNumber == 0 || entry.serialNumber == targetSerial)
+        }) {
+            return exact.interface
+        }
+
+        if countExternalOnlineDisplays() == 1, entries.count == 1 {
+            return entries[0].interface
+        }
+        return nil
+    }
+
+    private func countExternalOnlineDisplays() -> Int {
+        var onlineCount: UInt32 = 0
+        var online = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetOnlineDisplayList(16, &online, &onlineCount) == .success else { return 0 }
+        return online.prefix(Int(onlineCount)).filter {
+            CGDisplayIsBuiltin($0) == 0 && CGDisplayVendorNumber($0) != 0x4442
+        }.count
+    }
+
+    private func discoverIntelI2CEntries() -> [IntelI2CEntry] {
+        guard let matching = IOServiceMatching("IODisplayConnect") else { return [] }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return []
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var results: [IntelI2CEntry] = []
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iterator)
+            }
+            let info = IODisplayCreateInfoDictionary(service, IOOptionBits(kIODisplayOnlyPreferredName))?.takeRetainedValue() as? [String: Any]
+            let vendorID = (info?[kDisplayVendorID] as? NSNumber)?.uint32Value
+            let productID = (info?[kDisplayProductID] as? NSNumber)?.uint32Value
+            let serial = (info?[kDisplaySerialNumber] as? NSNumber)?.uint32Value
+
+            var framebuffer: io_registry_entry_t = 0
+            guard IORegistryEntryGetParentEntry(service, kIOServicePlane, &framebuffer) == KERN_SUCCESS,
+                  framebuffer != 0 else {
+                continue
+            }
+            defer { IOObjectRelease(framebuffer) }
+
+            var busCount: IOItemCount = 0
+            guard IOFBGetI2CInterfaceCount(framebuffer, &busCount) == KERN_SUCCESS, busCount > 0 else {
+                continue
+            }
+            for bus in 0..<busCount {
+                var rawIface: io_service_t = 0
+                if IOFBCopyI2CInterfaceForBus(framebuffer, bus, &rawIface) == KERN_SUCCESS, rawIface != 0 {
+                    results.append(IntelI2CEntry(
+                        interface: RetainedIOObject(taking: rawIface),
+                        productID: productID,
+                        vendorID: vendorID,
+                        serialNumber: serial
+                    ))
+                }
+            }
+        }
+        return results
     }
 
     private func discoverExternalAVServices() -> [ServiceEntry] {

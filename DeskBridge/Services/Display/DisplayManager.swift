@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import IOKit
+import IOKit.graphics
 
 final class DisplayManager {
     private typealias DisplayServicesCanChangeFn = @convention(c) (CGDirectDisplayID) -> Bool
@@ -644,6 +645,13 @@ final class DisplayManager {
 
     private func queryHardwareNativePixelsFromIORegistry(vendorID: UInt32, productID: UInt32) -> (width: Int, height: Int)? {
         guard vendorID > 0, productID > 0 else { return nil }
+        if let appleSilicon = queryHardwareNativePixelsFromMobileFramebuffer(vendorID: vendorID, productID: productID) {
+            return appleSilicon
+        }
+        return queryHardwareNativePixelsFromEDID(vendorID: vendorID, productID: productID)
+    }
+
+    private func queryHardwareNativePixelsFromMobileFramebuffer(vendorID: UInt32, productID: UInt32) -> (width: Int, height: Int)? {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"), &iterator) == KERN_SUCCESS else {
             return nil
@@ -673,6 +681,35 @@ final class DisplayManager {
                let nh = (attrs["NativeFormatVerticalPixels"] as? NSNumber)?.intValue,
                nw >= 640, nh >= 480 {
                 return (nw, nh)
+            }
+        }
+        return nil
+    }
+
+    private func queryHardwareNativePixelsFromEDID(vendorID: UInt32, productID: UInt32) -> (width: Int, height: Int)? {
+        guard let matching = IOServiceMatching("IODisplayConnect") else { return nil }
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer {
+                IOObjectRelease(service)
+                service = IOIteratorNext(iterator)
+            }
+            guard let info = IODisplayCreateInfoDictionary(service, IOOptionBits(kIODisplayOnlyPreferredName))?.takeRetainedValue() as? [String: Any] else {
+                continue
+            }
+            let regVendor = (info[kDisplayVendorID] as? NSNumber)?.uint32Value
+            let regProduct = (info[kDisplayProductID] as? NSNumber)?.uint32Value
+            guard regVendor == vendorID, regProduct == productID else { continue }
+
+            if let edid = info[kIODisplayEDIDKey] as? Data,
+               let native = EDIDParser.preferredNativePixels(from: edid) {
+                return native
             }
         }
         return nil

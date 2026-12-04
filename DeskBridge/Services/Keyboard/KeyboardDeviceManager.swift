@@ -46,9 +46,15 @@ final class KeyboardDeviceManager {
 
     func devices() -> [KeyboardDevice] {
         guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> else { return [] }
-        return devices.map { device in
+        let rawDevices: [KeyboardDevice] = devices.compactMap { device in
             func number(_ key: String) -> Int? { (IOHIDDeviceGetProperty(device, key as CFString) as? NSNumber)?.intValue }
             func string(_ key: String) -> String? { IOHIDDeviceGetProperty(device, key as CFString) as? String }
+            let primaryUsagePage = number(kIOHIDPrimaryUsagePageKey)
+            let primaryUsage = number(kIOHIDPrimaryUsageKey)
+            guard (primaryUsagePage == nil || primaryUsagePage == 1),
+                  (primaryUsage == nil || primaryUsage == 6) else {
+                return nil
+            }
             let vendor = number(kIOHIDVendorIDKey)
             let product = number(kIOHIDProductIDKey)
             let location = number(kIOHIDLocationIDKey)
@@ -65,6 +71,24 @@ final class KeyboardDeviceManager {
                 transport: string(kIOHIDTransportKey) ?? "未知",
                 builtIn: builtIn
             )
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+
+        // 对同一物理设备的多键盘接口（例如 6KRO + NKRO）按兼容组折叠为单条展示；存在冲突时保留全部以便拦截
+        var collapsed: [KeyboardDevice] = []
+        var emittedIdentities = Set<DeviceIdentity>()
+        let sortedRaw = rawDevices.sorted {
+            let order = $0.name.localizedStandardCompare($1.name)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+        for device in sortedRaw {
+            if let identity = device.matchingIdentity, identity.isCompatibleGroup(in: sortedRaw) {
+                if emittedIdentities.insert(identity).inserted {
+                    collapsed.append(device)
+                }
+            } else {
+                collapsed.append(device)
+            }
+        }
+        return collapsed
     }
 }

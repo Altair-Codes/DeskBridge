@@ -181,7 +181,7 @@ final class AppState {
         guard let device = selectedDevice, let identity = device.matchingIdentity else {
             return "请选择可识别的外接键盘。"
         }
-        guard identity.isUnique(in: devices) else {
+        guard identity.isCompatibleGroup(in: devices) else {
             return "设备标识不唯一，不能启用映射。"
         }
         return "可启用 Mac 键位布局：Alt 为 Command，Win 为 Option，Ctrl 保持 Control。"
@@ -193,7 +193,7 @@ final class AppState {
               let identity = device.matchingIdentity else {
             return false
         }
-        return identity.isUnique(in: devices)
+        return identity.isCompatibleGroup(in: devices)
     }
 
     // MARK: - 生命周期与内存治理

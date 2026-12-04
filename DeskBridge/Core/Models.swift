@@ -55,10 +55,17 @@ public struct KeyboardDevice: Identifiable, Equatable, Sendable {
     }
 
     public var matchingIdentity: DeviceIdentity? {
-        guard builtIn == false || (builtIn == nil && transport.localizedCaseInsensitiveContains("bluetooth")),
+        guard builtIn != true,
               let vendorID, vendorID > 0,
               let productID, productID > 0,
               let locationID, locationID > 0 else {
+            return nil
+        }
+        let isBluetooth = transport.localizedCaseInsensitiveContains("bluetooth")
+        let isAppleInternalName = name.localizedCaseInsensitiveContains("Apple Internal")
+            || (vendorID == 0x05AC && name.localizedCaseInsensitiveContains("Internal"))
+        let isExternalUSB = transport.caseInsensitiveCompare("USB") == .orderedSame && !isAppleInternalName
+        guard builtIn == false || (builtIn == nil && (isBluetooth || isExternalUSB)) else {
             return nil
         }
         return DeviceIdentity(vendorID: vendorID, productID: productID, locationID: locationID)
@@ -79,6 +86,19 @@ public struct DeviceIdentity: Codable, Equatable, Hashable, Sendable {
     public func isUnique(in devices: [KeyboardDevice]) -> Bool {
         // Include internal and unknown devices in collision detection.
         devices.filter { $0.vendorID == vendorID && $0.productID == productID && $0.locationID == locationID }.count == 1
+    }
+
+    public func isCompatibleGroup(in devices: [KeyboardDevice]) -> Bool {
+        let matches = devices.filter { $0.vendorID == vendorID && $0.productID == productID && $0.locationID == locationID }
+        guard let first = matches.first, first.matchingIdentity == self else {
+            return false
+        }
+        return matches.allSatisfy {
+            $0.matchingIdentity == self
+                && $0.name == first.name
+                && $0.transport == first.transport
+                && $0.builtIn == first.builtIn
+        }
     }
 }
 
@@ -194,6 +214,93 @@ public struct MouseScrollPreference: Codable, Equatable, Sendable {
         self.shiftHorizontalScroll = shiftHorizontalScroll
         self.excludedBundleIDs = excludedBundleIDs
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case reverseVertical
+        case reverseHorizontal
+        case smoothScrolling
+        case stepSize
+        case smoothDurationMs
+        case speedMultiplier
+        case shiftHorizontalScroll
+        case excludedBundleIDs
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case global
+        case applications
+    }
+
+    private struct LegacyGlobal: Decodable {
+        let reverseVertical: Bool?
+        let reverseHorizontal: Bool?
+        let smoothVertical: Bool?
+        let duration: Double?
+        let speed: Double?
+    }
+
+    private struct LegacyApplication: Decodable {
+        let enabled: Bool?
+        let bundleID: String?
+        let bundleIdentifier: String?
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let legacyGlobal = try legacyContainer.decodeIfPresent(LegacyGlobal.self, forKey: .global)
+        let legacyApps = try legacyContainer.decodeIfPresent([LegacyApplication].self, forKey: .applications)
+
+        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        reverseVertical = try container.decodeIfPresent(Bool.self, forKey: .reverseVertical)
+            ?? legacyGlobal?.reverseVertical
+            ?? true
+        reverseHorizontal = try container.decodeIfPresent(Bool.self, forKey: .reverseHorizontal)
+            ?? legacyGlobal?.reverseHorizontal
+            ?? false
+        smoothScrolling = try container.decodeIfPresent(Bool.self, forKey: .smoothScrolling)
+            ?? legacyGlobal?.smoothVertical
+            ?? true
+        stepSize = try container.decodeIfPresent(Double.self, forKey: .stepSize) ?? 32.0
+
+        if let ms = try container.decodeIfPresent(Double.self, forKey: .smoothDurationMs) {
+            smoothDurationMs = ms
+        } else if let rawDuration = legacyGlobal?.duration, rawDuration > 0, rawDuration.isFinite {
+            let scaledMs = rawDuration <= 5.0 ? rawDuration * 1000.0 : rawDuration
+            smoothDurationMs = min(max(scaledMs, 100.0), 450.0)
+        } else {
+            smoothDurationMs = 220.0
+        }
+
+        if let mult = try container.decodeIfPresent(Double.self, forKey: .speedMultiplier) {
+            speedMultiplier = mult
+        } else if let rawSpeed = legacyGlobal?.speed, rawSpeed.isFinite {
+            speedMultiplier = min(max(rawSpeed, 0.5), 3.0)
+        } else {
+            speedMultiplier = 1.0
+        }
+
+        shiftHorizontalScroll = try container.decodeIfPresent(Bool.self, forKey: .shiftHorizontalScroll) ?? true
+
+        if let excluded = try container.decodeIfPresent([String].self, forKey: .excludedBundleIDs) {
+            excludedBundleIDs = excluded
+        } else if let legacyApps {
+            var seen = Set<String>()
+            var result: [String] = []
+            for app in legacyApps where app.enabled == false {
+                let candidate = (app.bundleID ?? app.bundleIdentifier ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !candidate.isEmpty else { continue }
+                if seen.insert(candidate.lowercased()).inserted {
+                    result.append(candidate)
+                }
+            }
+            excludedBundleIDs = result
+        } else {
+            excludedBundleIDs = []
+        }
+    }
 }
 
 public struct UpdatePreference: Codable, Equatable, Sendable {
@@ -251,14 +358,21 @@ public struct Configuration: Codable, Equatable, Sendable {
         case update
     }
 
+    private enum LegacyCodingKeys: String, CodingKey {
+        case enabledDevices
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
         let rawVersion = try container.decode(Int.self, forKey: .schemaVersion)
         guard (1...Self.currentVersion).contains(rawVersion) else {
             throw ConfigurationError.unsupportedVersion(rawVersion)
         }
         schemaVersion = Self.currentVersion
-        selectedDevice = try container.decodeIfPresent(DeviceIdentity.self, forKey: .selectedDevice)
+        let decodedSelected = try container.decodeIfPresent(DeviceIdentity.self, forKey: .selectedDevice)
+        let legacyEnabled = try legacyContainer.decodeIfPresent([DeviceIdentity].self, forKey: .enabledDevices)
+        selectedDevice = decodedSelected ?? legacyEnabled?.first
         preferredMode = try container.decodeIfPresent(KeyboardMode.self, forKey: .preferredMode) ?? .unchanged
         onboardingComplete = try container.decodeIfPresent(Bool.self, forKey: .onboardingComplete) ?? false
         themePreference = try container.decodeIfPresent(ThemePreference.self, forKey: .themePreference) ?? .auto

@@ -327,3 +327,28 @@ public enum HiDPICalculator {
         (value / 2) * 2
     }
 }
+
+public enum EDIDParser {
+    /// 从标准 128+ 字节 EDID 的首个 Detailed Timing Descriptor（偏移 54）解析面板物理原生像素尺寸。
+    public static func preferredNativePixels(from edid: Data) -> (width: Int, height: Int)? {
+        guard edid.count >= 128 else { return nil }
+        guard edid[0] == 0x00,
+              edid[1] == 0xFF,
+              edid[2] == 0xFF,
+              edid[3] == 0xFF,
+              edid[4] == 0xFF,
+              edid[5] == 0xFF,
+              edid[6] == 0xFF,
+              edid[7] == 0x00 else {
+            return nil
+        }
+
+        let pixelClock = Int(edid[54]) | (Int(edid[55]) << 8)
+        guard pixelClock > 0 else { return nil }
+
+        let width = Int(edid[56]) | ((Int(edid[58]) & 0xF0) << 4)
+        let height = Int(edid[59]) | ((Int(edid[61]) & 0xF0) << 4)
+        guard width >= 640, height >= 480 else { return nil }
+        return (width, height)
+    }
+}

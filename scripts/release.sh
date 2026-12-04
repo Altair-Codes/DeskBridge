@@ -9,15 +9,76 @@ VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIS
 DIST_DIR="$ROOT_DIR/dist"
 BUILD_DIR="$ROOT_DIR/build/ReleaseArchive"
 
-echo "==> Building DeskBridge v${VERSION} (Release)..."
-xcodebuild \
-  -project "$ROOT_DIR/DeskBridge.xcodeproj" \
-  -scheme DeskBridge \
-  -configuration Release \
-  -derivedDataPath "$BUILD_DIR" \
-  clean build
-
 APP_PATH="$BUILD_DIR/Build/Products/Release/DeskBridge.app"
+
+CLT_WORK=""
+DMG_STAGE=""
+cleanup() {
+  [ -n "$CLT_WORK" ] && rm -rf "$CLT_WORK"
+  [ -n "$DMG_STAGE" ] && rm -rf "$DMG_STAGE"
+}
+trap cleanup EXIT
+
+echo "==> Building DeskBridge v${VERSION} (Release)..."
+if xcodebuild -version >/dev/null 2>&1; then
+  xcodebuild \
+    -project "$ROOT_DIR/DeskBridge.xcodeproj" \
+    -scheme DeskBridge \
+    -configuration Release \
+    -derivedDataPath "$BUILD_DIR" \
+    clean build
+else
+  echo "    (Xcode unavailable, falling back to CommandLineTools universal swiftc build)"
+  CLT_WORK="$(mktemp -d "${TMPDIR:-/tmp}/deskbridge-clt.XXXXXX")"
+  rm -rf "$APP_PATH"
+  mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
+
+  SWIFT_FILES=("${(@f)$(find "$ROOT_DIR/DeskBridge" -type f -name '*.swift' | sort)}")
+  if [ "${#SWIFT_FILES[@]}" -eq 0 ]; then
+    echo "Error: No Swift source files found under $ROOT_DIR/DeskBridge"
+    exit 1
+  fi
+
+  for ARCH in x86_64 arm64; do
+    echo "    Compiling ${ARCH}..."
+    xcrun swiftc -swift-version 5 -O -parse-as-library \
+      -target "${ARCH}-apple-macosx15.0" \
+      -module-cache-path "$CLT_WORK/module-cache-${ARCH}" \
+      -o "$CLT_WORK/DeskBridge-${ARCH}" \
+      "${SWIFT_FILES[@]}"
+  done
+
+  xcrun lipo -create "$CLT_WORK/DeskBridge-x86_64" "$CLT_WORK/DeskBridge-arm64" -output "$APP_PATH/Contents/MacOS/DeskBridge"
+  xcrun lipo "$APP_PATH/Contents/MacOS/DeskBridge" -verify_arch x86_64 arm64
+
+  cp "$PLIST_PATH" "$APP_PATH/Contents/Info.plist"
+  PLIST_BIN="/usr/libexec/PlistBuddy"
+  "$PLIST_BIN" -c 'Set :CFBundleIdentifier com.songh.deskbridge' "$APP_PATH/Contents/Info.plist"
+  "$PLIST_BIN" -c 'Set :CFBundleExecutable DeskBridge' "$APP_PATH/Contents/Info.plist"
+  "$PLIST_BIN" -c 'Set :LSMinimumSystemVersion 15.0' "$APP_PATH/Contents/Info.plist"
+  "$PLIST_BIN" -c 'Delete :CFBundleIconFile' "$APP_PATH/Contents/Info.plist" >/dev/null 2>&1 || true
+  "$PLIST_BIN" -c 'Add :CFBundleIconFile string AppIcon' "$APP_PATH/Contents/Info.plist"
+
+  ICONS_DIR="$ROOT_DIR/DeskBridge/Assets.xcassets/AppIcon.appiconset"
+  python3 - "$ICONS_DIR" "$APP_PATH/Contents/Resources/AppIcon.icns" <<'PY'
+import pathlib
+import struct
+import sys
+
+icons = pathlib.Path(sys.argv[1])
+chunks = []
+for kind, size in ((b'icp4', 16), (b'icp5', 32), (b'icp6', 64),
+                   (b'ic07', 128), (b'ic08', 256), (b'ic09', 512), (b'ic10', 1024)):
+    data = (icons / f'icon-{size}.png').read_bytes()
+    chunks.append(kind + struct.pack('>I', len(data) + 8) + data)
+content = b''.join(chunks)
+pathlib.Path(sys.argv[2]).write_bytes(b'icns' + struct.pack('>I', len(content) + 8) + content)
+PY
+
+  codesign --force --sign - "$APP_PATH"
+  codesign --verify --strict "$APP_PATH"
+fi
+
 if [ ! -d "$APP_PATH" ]; then
   echo "Error: DeskBridge.app not found at $APP_PATH"
   exit 1
@@ -33,7 +94,6 @@ DMG_NAME="DeskBridge-v${VERSION}.dmg"
 DMG_PATH="$DIST_DIR/${DMG_NAME}"
 DMG_SHA_PATH="${DMG_PATH}.sha256"
 DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/deskbridge-dmg.XXXXXX")"
-trap 'rm -rf "$DMG_STAGE"' EXIT
 
 rm -f "$ZIP_PATH" "$ZIP_SHA_PATH" "$DMG_PATH" "$DMG_SHA_PATH"
 

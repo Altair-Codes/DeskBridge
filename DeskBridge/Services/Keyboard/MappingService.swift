@@ -39,7 +39,7 @@ struct HIDMappingBackend: DeviceMappingBackend, Sendable {
         return String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
     }
 
-    private func checkedMatching(_ device: DeviceIdentity) throws -> String {
+    private func checkedMatching(_ device: DeviceIdentity) throws -> (String, Set<UInt64>) {
         let match = try matching(device)
         let output = try invoke(["list", "--ndjson", "--matching", match])
         let services = try output.split(whereSeparator: \.isNewline).compactMap { line -> [String: Any]? in
@@ -49,23 +49,71 @@ struct HIDMappingBackend: DeviceMappingBackend, Sendable {
             }
             return object["type"] as? String == "service" ? object : nil
         }
-        guard services.count == 1,
-              (services[0]["Built-In"] as? Bool) != true,
-              let transport = services[0]["Transport"] as? String,
-              transport.localizedCaseInsensitiveContains("bluetooth") || (services[0]["Built-In"] as? Bool) == false else {
+        let ids = services.compactMap { ($0["IORegistryEntryID"] as? NSNumber)?.uint64Value }
+        guard !services.isEmpty,
+              ids.count == services.count,
+              Set(ids).count == ids.count else {
+            throw HIDMappingError(message: "无法确认外接键盘服务，已停止操作。")
+        }
+
+        let firstTransport = services[0]["Transport"] as? String
+        let firstProduct = services[0]["Product"] as? String
+        let allSafeExternal = services.allSatisfy { service in
+            guard (service["Built-In"] as? Bool) != true else { return false }
+            let transport = (service["Transport"] as? String) ?? ""
+            let product = (service["Product"] as? String) ?? ""
+            let vendorID = (service["VendorID"] as? NSNumber)?.intValue ?? 0
+            let isBluetooth = transport.localizedCaseInsensitiveContains("bluetooth")
+            let isAppleInternal = product.localizedCaseInsensitiveContains("Apple Internal")
+                || (vendorID == 0x05AC && product.localizedCaseInsensitiveContains("Internal"))
+            let isExternalUSB = transport.caseInsensitiveCompare("USB") == .orderedSame && !isAppleInternal
+            let matchesType = (service["Built-In"] as? Bool) == false || isBluetooth || isExternalUSB
+            let sameGroup = (service["Transport"] as? String) == firstTransport
+                && (service["Product"] as? String) == firstProduct
+            return matchesType && sameGroup
+        }
+        guard allSafeExternal else {
             throw HIDMappingError(message: "无法确认唯一的外接键盘服务，已停止操作。")
         }
-        return match
+        return (match, Set(ids))
     }
 
     func read(device: DeviceIdentity) throws -> [KeyMapping] {
-        let match = try checkedMatching(device)
+        let (match, expectedIDs) = try checkedMatching(device)
         let output = try invoke(["property", "--matching", match, "--get", "UserKeyMapping"])
-        let lines = output.components(separatedBy: .newlines).filter { $0.contains("UserKeyMapping") }
-        guard lines.count == 1, let range = output.range(of: "UserKeyMapping") else {
-            throw HIDMappingError(message: "无法唯一读取设备映射。")
+        let ns = output as NSString
+        let headerRegex = try NSRegularExpression(pattern: "(?m)^[ \\t]*(?:0[xX])?([0-9a-fA-F]+)[ \\t]+UserKeyMapping[ \\t]+")
+        let headers = headerRegex.matches(in: output, range: NSRange(location: 0, length: ns.length))
+        var values: [UInt64: [KeyMapping]] = [:]
+        for (index, header) in headers.enumerated() {
+            guard let id = UInt64(ns.substring(with: header.range(at: 1)), radix: 16),
+                  expectedIDs.contains(id),
+                  values[id] == nil else {
+                throw HIDMappingError(message: "设备映射服务标识异常。")
+            }
+            let start = NSMaxRange(header.range)
+            let end = index + 1 < headers.count ? headers[index + 1].range.location : ns.length
+            values[id] = try parseMapping(ns.substring(with: NSRange(location: start, length: end - start)))
         }
-        let value = String(output[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Set(values.keys) == expectedIDs else {
+            throw HIDMappingError(message: "无法读取全部键盘接口的映射。")
+        }
+        let sortedIDs = expectedIDs.sorted()
+        guard let first = values[sortedIDs[0]] else {
+            throw HIDMappingError(message: "无法读取设备映射。")
+        }
+        let normalize: ([KeyMapping]) -> [KeyMapping] = { list in
+            list.sorted { $0.source == $1.source ? $0.destination < $1.destination : $0.source < $1.source }
+        }
+        let baseline = normalize(first)
+        guard sortedIDs.allSatisfy({ normalize(values[$0]!) == baseline }) else {
+            throw HIDMappingError(message: "同一键盘不同接口的映射不一致，拒绝覆盖。")
+        }
+        return first
+    }
+
+    private func parseMapping(_ raw: String) throws -> [KeyMapping] {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if value == "(null)" || value.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\n", with: "") == "()" {
             return []
         }
@@ -107,7 +155,7 @@ struct HIDMappingBackend: DeviceMappingBackend, Sendable {
     }
 
     func write(device: DeviceIdentity, mappings: [KeyMapping]) throws {
-        let match = try checkedMatching(device)
+        let (match, _) = try checkedMatching(device)
         func full(_ usage: UInt64) -> UInt64 { usage <= 0xffff_ffff ? 0x700000000 | usage : usage }
         let entries = mappings.map { [srcKey: full($0.source), dstKey: full($0.destination)] }
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: ["UserKeyMapping": entries]), as: UTF8.self)

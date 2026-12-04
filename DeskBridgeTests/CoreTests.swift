@@ -11,9 +11,24 @@ final class CoreTests: XCTestCase {
         let external = device(id: "1", builtIn: false)
         XCTAssertNotNil(external.matchingIdentity)
         XCTAssertNil(device(id: "2", builtIn: true).matchingIdentity)
-        XCTAssertNil(device(id: "3", builtIn: nil).matchingIdentity)
+
+        // macOS 26 / Intel USB 外接键盘可能不返回 Built-In 属性，需安全放行
+        let usbNilBuiltIn = device(id: "3", builtIn: nil, transport: "USB")
+        XCTAssertNotNil(usbNilBuiltIn.matchingIdentity)
+
+        // 排除内置 Apple 键盘及非外部总线（SPI/未知）
+        let appleInternalUSB = KeyboardDevice(id: "4", name: "Apple Internal Keyboard / Trackpad", vendorID: 0x05AC, productID: 0x027A, locationID: 123, transport: "USB", builtIn: nil)
+        XCTAssertNil(appleInternalUSB.matchingIdentity)
+        XCTAssertNil(device(id: "5", builtIn: nil, transport: "SPI").matchingIdentity)
+        XCTAssertNil(device(id: "6", builtIn: nil, transport: "未知").matchingIdentity)
+
         XCTAssertTrue(external.matchingIdentity!.isUnique(in: [external]))
         XCTAssertFalse(external.matchingIdentity!.isUnique(in: [external, device(id: "2", builtIn: true)]))
+
+        // 同物理设备多键盘接口（如 6KRO + NKRO）应通过 isCompatibleGroup，但与内置设备碰撞仍拦截
+        let secondInterface = device(id: "7", builtIn: nil, transport: "USB")
+        XCTAssertTrue(usbNilBuiltIn.matchingIdentity!.isCompatibleGroup(in: [usbNilBuiltIn, secondInterface]))
+        XCTAssertFalse(usbNilBuiltIn.matchingIdentity!.isCompatibleGroup(in: [usbNilBuiltIn, device(id: "2", builtIn: true)]))
     }
 
     func testRestoreOnlyWhenOwnedValueStillPresent() {
@@ -41,8 +56,8 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: store.url, encoding: .utf8), "{\"schemaVersion\":999}")
     }
 
-    private func device(id: String, builtIn: Bool?) -> KeyboardDevice {
-        KeyboardDevice(id: id, name: "Keyboard", vendorID: 1, productID: 2, locationID: 3, transport: "USB", builtIn: builtIn)
+    private func device(id: String, builtIn: Bool?, transport: String = "USB") -> KeyboardDevice {
+        KeyboardDevice(id: id, name: "Keyboard", vendorID: 1, productID: 2, locationID: 3, transport: transport, builtIn: builtIn)
     }
 }
 
@@ -690,5 +705,90 @@ extension CoreTests {
         } else {
             XCTFail("Expected fallback payload to evaluate as updateAvailable")
         }
+    }
+
+    func testLegacyWinlayV2ConfigurationMigratesCleanlyWithoutError() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("configuration.json")
+
+        let winlayJSON = """
+        {
+          "enabledDevices": [
+            { "locationID": 340787200, "productID": 725, "vendorID": 5426 }
+          ],
+          "mouseScroll": {
+            "applications": [
+              { "bundleID": "com.apple.Terminal", "enabled": false },
+              { "bundleID": "com.apple.Safari", "enabled": true }
+            ],
+            "enabled": false,
+            "global": {
+              "duration": 0.09,
+              "reverseHorizontal": false,
+              "reverseVertical": true,
+              "smoothHorizontal": false,
+              "smoothVertical": true,
+              "speed": 3.5
+            }
+          },
+          "onboardingComplete": true,
+          "preferredMode": "unchanged",
+          "profiles": [],
+          "schemaVersion": 2,
+          "selectedDevice": { "locationID": 340787200, "productID": 725, "vendorID": 5426 },
+          "showDockIcon": false,
+          "showMenuBarIcon": false
+        }
+        """
+        try Data(winlayJSON.utf8).write(to: url)
+
+        let store = ConfigurationStore(url: url)
+        let migrated = try store.load()
+        XCTAssertEqual(migrated.schemaVersion, 3)
+        XCTAssertTrue(migrated.onboardingComplete)
+        XCTAssertEqual(migrated.selectedDevice, DeviceIdentity(vendorID: 5426, productID: 725, locationID: 340787200))
+        XCTAssertFalse(migrated.mouseScroll.enabled)
+        XCTAssertTrue(migrated.mouseScroll.reverseVertical)
+        XCTAssertFalse(migrated.mouseScroll.reverseHorizontal)
+        XCTAssertTrue(migrated.mouseScroll.smoothScrolling)
+        XCTAssertEqual(migrated.mouseScroll.smoothDurationMs, 100.0)
+        XCTAssertEqual(migrated.mouseScroll.speedMultiplier, 3.0)
+        XCTAssertEqual(migrated.mouseScroll.excludedBundleIDs, ["com.apple.Terminal"])
+
+        try store.save(migrated)
+        XCTAssertEqual(try store.load(), migrated)
+    }
+
+    func testEDIDParserExtractsPreferredNativePixels() {
+        func makeEDID(width: Int, height: Int) -> Data {
+            var bytes = [UInt8](repeating: 0, count: 128)
+            let header: [UInt8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]
+            bytes.replaceSubrange(0..<8, with: header)
+            // Pixel clock non-zero at 54..55
+            bytes[54] = 0x4D
+            bytes[55] = 0xD0
+            bytes[56] = UInt8(width & 0xFF)
+            bytes[58] = UInt8(((width >> 8) & 0x0F) << 4)
+            bytes[59] = UInt8(height & 0xFF)
+            bytes[61] = UInt8(((height >> 8) & 0x0F) << 4)
+            return Data(bytes)
+        }
+
+        let edid4K = makeEDID(width: 3840, height: 2160)
+        let parsed4K = EDIDParser.preferredNativePixels(from: edid4K)
+        XCTAssertEqual(parsed4K?.width, 3840)
+        XCTAssertEqual(parsed4K?.height, 2160)
+
+        let edid2K = makeEDID(width: 2560, height: 1440)
+        let parsed2K = EDIDParser.preferredNativePixels(from: edid2K)
+        XCTAssertEqual(parsed2K?.width, 2560)
+        XCTAssertEqual(parsed2K?.height, 1440)
+
+        XCTAssertNil(EDIDParser.preferredNativePixels(from: Data([0x00, 0xFF, 0xFF])))
+        var badHeader = edid4K
+        badHeader[0] = 0x01
+        XCTAssertNil(EDIDParser.preferredNativePixels(from: badHeader))
     }
 }

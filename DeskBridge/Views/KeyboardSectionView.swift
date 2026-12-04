@@ -135,6 +135,9 @@ struct KeyboardSectionView: View {
         if device.builtIn == true { return "内置" }
         if device.builtIn == false { return "外接" }
         if device.transport.localizedCaseInsensitiveContains("bluetooth") { return "蓝牙外接" }
+        if device.matchingIdentity != nil && device.transport.caseInsensitiveCompare("USB") == .orderedSame {
+            return "USB 外接"
+        }
         return "内置状态未知"
     }
 
