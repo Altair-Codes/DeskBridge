@@ -119,9 +119,12 @@ struct MenuPanelView: View {
                         Menu {
                             ForEach(display.refreshOptions) { option in
                                 Button {
-                                    state.setRefreshRate(option.refreshRate, for: display)
+                                    state.setRefreshOption(option, for: display)
                                 } label: {
-                                    if abs(option.refreshRate - display.refreshRate) < 0.5 {
+                                    let isSelected = (option.modeNumber != nil)
+                                        ? (abs(option.refreshRate - display.refreshRate) < 0.5 && option.isVariable == display.currentIsVariableRefresh)
+                                        : (abs(option.refreshRate - display.refreshRate) < 0.5)
+                                    if isSelected {
                                         Label(option.label, systemImage: "checkmark")
                                     } else {
                                         Text(option.label)
@@ -139,12 +142,25 @@ struct MenuPanelView: View {
                         .fixedSize()
                     }
 
+                    Button {
+                        state.updateEyeCare { $0.enabled.toggle() }
+                    } label: {
+                        Label(
+                            state.configuration.eyeCare.enabled ? "护眼开" : "护眼",
+                            systemImage: state.configuration.eyeCare.enabled ? "eye.fill" : "eye"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(state.configuration.eyeCare.enabled ? Color.orange : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+
                     Spacer()
 
                     quickHiDPIControl(display: display, theme: theme)
                 }
 
-                Text("当前：\(display.resolutionSummary)\(display.isCurrentlyHiDPI ? " · HiDPI" : " · LoDPI")")
+                let colorTag = state.activeColorSourceByDisplay[display.id]?.badgeTitle
+                Text("当前：\(display.resolutionSummary)\(display.isCurrentlyHiDPI ? " · HiDPI" : " · LoDPI")\(colorTag.map { " · \($0)" } ?? "")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

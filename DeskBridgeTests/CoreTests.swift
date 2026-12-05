@@ -1150,4 +1150,218 @@ extension CoreTests {
         XCTAssertTrue(ModeSwitchVerification.matches(actual: crisp2K, expectedLogicalWidth: 2560, expectedLogicalHeight: 1440, requireHiDPI: true))
         XCTAssertFalse(ModeSwitchVerification.isOversizedLoDPI(actualLogicalWidth: 2560, actualLogicalHeight: 1440, nativePixelWidth: 2560, nativePixelHeight: 1440, isHiDPI: true))
     }
+
+    func testKeyboardAutoStartMigrationAndLocationIDDriftReconcile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.json")
+        // 模拟旧版配置（preferredMode == "windows" 且已选设备，但尚未写入 singleKeyMappingEnabled 字段）
+        let legacyJSON = """
+        {
+          "schemaVersion": 3,
+          "preferredMode": "windows",
+          "onboardingComplete": true,
+          "selectedDevice": {
+            "vendorID": 5426,
+            "productID": 725,
+            "locationID": 100
+          }
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: configURL)
+        let migrated = try ConfigurationStore(url: configURL).load()
+        XCTAssertTrue(migrated.singleKeyMappingEnabled)
+
+        // 模拟重启或接收器重连后 LocationID 从 100 漂移到 200，旧日志清理并在新端口无感重建
+        let oldIdentity = DeviceIdentity(vendorID: 5426, productID: 725, locationID: 100)
+        let newIdentity = DeviceIdentity(vendorID: 5426, productID: 725, locationID: 200)
+        XCTAssertTrue(oldIdentity.matchesVendorProduct(newIdentity))
+
+        final class PerDeviceTestBackend: DeviceMappingBackend {
+            var mappingsByDevice: [DeviceIdentity: [KeyMapping]] = [:]
+            func read(device: DeviceIdentity) throws -> [KeyMapping] {
+                mappingsByDevice[device] ?? []
+            }
+            func write(device: DeviceIdentity, mappings: [KeyMapping]) throws {
+                mappingsByDevice[device] = mappings
+            }
+        }
+
+        let backend = PerDeviceTestBackend()
+        let journal = TestJournal()
+        let tx = MappingTransaction(backend: backend, journal: journal)
+        try tx.apply(device: oldIdentity, mappings: KeyboardMode.windows.mappings)
+
+        let outcome = try tx.reconcile(
+            device: newIdentity,
+            mappings: KeyboardMode.windows.mappings,
+            onlineIdentities: [newIdentity]
+        )
+        XCTAssertEqual(outcome, .applied)
+        XCTAssertEqual(try journal.load()?.device, newIdentity)
+        XCTAssertEqual(try backend.read(device: newIdentity).count, KeyboardMode.windows.mappings.count)
+    }
+
+    func testExtendedColorTemperatureMathContrastGainAndRGBChannels() {
+        let neutral = ColorTemperatureMath.buildGammaLUT(
+            entries: 256,
+            brightness: 1.0,
+            contrast: 0.0,
+            gain: 1.0,
+            gamma: 1.0,
+            gammaRGB: RGBGain(red: 1.0, green: 1.0, blue: 1.0),
+            gainRGB: RGBGain(red: 1.0, green: 1.0, blue: 1.0),
+            kelvin: ColorTemperatureMath.neutralKelvin,
+            ambientTrueToneGain: RGBGain(red: 1.0, green: 1.0, blue: 1.0)
+        )
+        XCTAssertTrue(neutral.isIdentity)
+
+        let tuned = ColorTemperatureMath.buildGammaLUT(
+            entries: 256,
+            brightness: 0.9,
+            contrast: 0.25,
+            gain: 1.0,
+            gamma: 1.1,
+            gammaRGB: RGBGain(red: 1.1, green: 1.0, blue: 0.9),
+            gainRGB: RGBGain(red: 1.15, green: 1.0, blue: 0.8),
+            kelvin: 5000,
+            ambientTrueToneGain: RGBGain(red: 1.0, green: 0.96, blue: 0.88)
+        )
+        XCTAssertFalse(tuned.isIdentity)
+        XCTAssertGreaterThan(tuned.red[200], tuned.blue[200])
+        XCTAssertTrue(tuned.red.allSatisfy { $0 >= 0.0 && $0 <= 1.0 })
+        XCTAssertTrue(tuned.blue.allSatisfy { $0 >= 0.0 && $0 <= 1.0 })
+    }
+
+    func testColorPipelineEngineEyeCareScheduleCrossMidnightAndTrueTone() {
+        let schedule = EyeCareSchedulePreference(
+            enabled: true,
+            scheduleEnabled: true,
+            startHour: 21,
+            startMinute: 0,
+            endHour: 7,
+            endMinute: 0,
+            transitionMinutes: 30,
+            targetKelvin: 3800,
+            blueLightSoftening: 0.2
+        )
+
+        XCTAssertEqual(EyeCareMath.blendWeight(schedule: schedule, atMinutesSinceMidnight: 14 * 60), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(EyeCareMath.blendWeight(schedule: schedule, atMinutesSinceMidnight: 21 * 60 + 15), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(EyeCareMath.blendWeight(schedule: schedule, atMinutesSinceMidnight: 23 * 60), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(EyeCareMath.blendWeight(schedule: schedule, atMinutesSinceMidnight: 2 * 60), 1.0, accuracy: 0.0001)
+
+        let warmAmbient = AmbientLightReading.fromRGB(meanR: 0.65, meanG: 0.45, meanB: 0.25)
+        XCTAssertLessThan(warmAmbient.estimatedKelvin, 5500)
+        let ttGain = AmbientAdaptationMath.trueToneRGBGain(reading: warmAmbient, strength: 0.8)
+        XCTAssertGreaterThan(ttGain.red, ttGain.blue)
+
+        // 亮度死区保护：微小波动不应触发频繁亮度写盘
+        let held = AmbientAdaptationMath.recommendedBrightness(luma: 0.5, currentBrightness: 0.72, sensitivity: 1.0, deadband: 0.05)
+        XCTAssertEqual(held, 0.72, accuracy: 0.0001)
+    }
+
+    func testColorPipelineEnginePerAppAccuratePassthroughAndCustomOverride() {
+        var displayPref = DisplayPreference()
+        displayPref.colorAdjustEnabled = true
+        displayPref.colorTemperatureKelvin = 5000
+
+        let eyeCare = EyeCareSchedulePreference(enabled: true, scheduleEnabled: false, targetKelvin: 3800)
+        let ambientPref = AmbientCameraPreference(enabled: true, autoBrightnessEnabled: true, trueToneEnabled: true, trueToneStrength: 0.8)
+        let ambientReading = AmbientLightReading.fromRGB(meanR: 0.7, meanG: 0.5, meanB: 0.3)
+
+        let rules = [
+            PerAppColorRule(
+                bundleID: "com.apple.FinalCut",
+                appName: "Final Cut Pro",
+                enabled: true,
+                mode: .colorAccuratePassthrough,
+                iccProfilePath: "/Library/ColorSync/Profiles/DisplayP3.icc"
+            ),
+            PerAppColorRule(
+                bundleID: "com.microsoft.VSCode",
+                appName: "VS Code",
+                enabled: true,
+                mode: .custom,
+                colorTemperatureKelvin: 4200,
+                brightnessOffset: -0.1,
+                imageAdjustment: ImageAdjustmentPreference(contrast: 0.1)
+            )
+        ]
+
+        let accurateOutput = ColorPipelineEngine.resolve(
+            displayPreference: displayPref,
+            effectiveSoftwareBrightness: 1.0,
+            eyeCare: eyeCare,
+            ambientCamera: ambientPref,
+            ambientReading: ambientReading,
+            frontmostBundleID: "com.apple.FinalCut",
+            perAppRules: rules
+        )
+        XCTAssertEqual(accurateOutput.kelvin, ColorTemperatureMath.neutralKelvin, accuracy: 0.1)
+        XCTAssertEqual(accurateOutput.ambientTrueToneGain, RGBGain(red: 1.0, green: 1.0, blue: 1.0))
+        XCTAssertEqual(accurateOutput.preferredICCPath, "/Library/ColorSync/Profiles/DisplayP3.icc")
+        XCTAssertEqual(accurateOutput.source, .appAccurate(appName: "Final Cut Pro"))
+
+        let customOutput = ColorPipelineEngine.resolve(
+            displayPreference: displayPref,
+            effectiveSoftwareBrightness: 1.0,
+            eyeCare: eyeCare,
+            ambientCamera: ambientPref,
+            ambientReading: ambientReading,
+            frontmostBundleID: "com.microsoft.VSCode",
+            perAppRules: rules
+        )
+        XCTAssertEqual(customOutput.kelvin, 4200, accuracy: 0.1)
+        XCTAssertEqual(customOutput.contrast, 0.1, accuracy: 0.001)
+        XCTAssertEqual(customOutput.source, .appCustom(appName: "VS Code"))
+
+        let backgroundOutput = ColorPipelineEngine.resolve(
+            displayPreference: displayPref,
+            effectiveSoftwareBrightness: 1.0,
+            eyeCare: eyeCare,
+            ambientCamera: ambientPref,
+            ambientReading: ambientReading,
+            frontmostBundleID: "com.apple.Safari",
+            perAppRules: rules
+        )
+        XCTAssertEqual(backgroundOutput.source, .eyeCareAndTrueTone)
+        XCTAssertEqual(backgroundOutput.kelvin, 3800, accuracy: 1.0)
+    }
+
+    func testMiniMaxRecommendationJSONParsingAndSafetyClamping() throws {
+        let prompt = MiniMaxColorProtocol.buildUserPrompt(
+            displayName: "4K Monitor",
+            nativeResolution: "3840 × 2160",
+            currentBrightness: 0.72,
+            frontmostAppName: "Xcode",
+            ambientReading: AmbientLightReading.fromRGB(meanR: 0.5, meanG: 0.45, meanB: 0.35),
+            userIntent: "深夜写代码护眼"
+        )
+        XCTAssertTrue(prompt.contains("Xcode"))
+        XCTAssertTrue(prompt.contains("深夜写代码护眼"))
+
+        let wrappedJSON = """
+        ```json
+        {
+          "brightness": 1.6,
+          "colorTemperatureKelvin": 1500,
+          "contrast": 0.9,
+          "gamma": 0.1,
+          "gainRed": 1.05,
+          "gainGreen": 0.98,
+          "gainBlue": 0.85,
+          "rationale": "降低色温并柔和蓝光适合夜间长时间编程。"
+        }
+        ```
+        """
+        let parsed = try MiniMaxColorProtocol.parseRecommendation(fromAssistantContent: wrappedJSON)
+        XCTAssertEqual(parsed.brightness, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(parsed.colorTemperatureKelvin, ColorTemperatureMath.minKelvin, accuracy: 0.0001)
+        XCTAssertEqual(parsed.contrast, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(parsed.gamma, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(parsed.gainBlue, 0.85, accuracy: 0.0001)
+    }
 }

@@ -2,7 +2,7 @@ import Foundation
 
 enum DisplayOverrideStatus: Equatable, Sendable {
     case notInstalled
-    /// 已安装有效成对编码的 Override 配置（无论是本应用还是 BetterDisplay 生成）
+    /// 已安装有效成对编码的系统 Override 配置
     case installedValid([CustomLogicalResolution])
     /// 检测到旧版缺少 8 字节缓冲伴随声明的不完整配置，需重新写入升级
     case needsUpgrade

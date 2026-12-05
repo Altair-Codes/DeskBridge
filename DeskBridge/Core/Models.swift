@@ -83,6 +83,11 @@ public struct DeviceIdentity: Codable, Equatable, Hashable, Sendable {
         self.locationID = locationID
     }
 
+    /// 忽略 USB/蓝牙重连后可能变化的 LocationID，用于同一物理外接键盘端口漂移自愈。
+    public func matchesVendorProduct(_ other: DeviceIdentity) -> Bool {
+        vendorID == other.vendorID && productID == other.productID
+    }
+
     public func isUnique(in devices: [KeyboardDevice]) -> Bool {
         // Include internal and unknown devices in collision detection.
         devices.filter { $0.vendorID == vendorID && $0.productID == productID && $0.locationID == locationID }.count == 1
@@ -128,6 +133,270 @@ public struct CustomLogicalResolution: Codable, Equatable, Hashable, Identifiabl
     }
 }
 
+public struct ImageAdjustmentPreference: Codable, Equatable, Sendable {
+    public var contrast: Double
+    public var gain: Double
+    public var gamma: Double
+    public var gammaRed: Double
+    public var gammaGreen: Double
+    public var gammaBlue: Double
+    public var gainRed: Double
+    public var gainGreen: Double
+    public var gainBlue: Double
+
+    public init(
+        contrast: Double = 0.0,
+        gain: Double = 1.0,
+        gamma: Double = 1.0,
+        gammaRed: Double = 1.0,
+        gammaGreen: Double = 1.0,
+        gammaBlue: Double = 1.0,
+        gainRed: Double = 1.0,
+        gainGreen: Double = 1.0,
+        gainBlue: Double = 1.0
+    ) {
+        self.contrast = contrast
+        self.gain = gain
+        self.gamma = gamma
+        self.gammaRed = gammaRed
+        self.gammaGreen = gammaGreen
+        self.gammaBlue = gammaBlue
+        self.gainRed = gainRed
+        self.gainGreen = gainGreen
+        self.gainBlue = gainBlue
+    }
+
+    public var isNeutral: Bool {
+        abs(contrast) < 0.005
+            && abs(gain - 1.0) < 0.005
+            && abs(gamma - 1.0) < 0.005
+            && abs(gammaRed - 1.0) < 0.005
+            && abs(gammaGreen - 1.0) < 0.005
+            && abs(gammaBlue - 1.0) < 0.005
+            && abs(gainRed - 1.0) < 0.005
+            && abs(gainGreen - 1.0) < 0.005
+            && abs(gainBlue - 1.0) < 0.005
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case contrast, gain, gamma, gammaRed, gammaGreen, gammaBlue, gainRed, gainGreen, gainBlue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? 0.0
+        gain = try c.decodeIfPresent(Double.self, forKey: .gain) ?? 1.0
+        gamma = try c.decodeIfPresent(Double.self, forKey: .gamma) ?? 1.0
+        gammaRed = try c.decodeIfPresent(Double.self, forKey: .gammaRed) ?? 1.0
+        gammaGreen = try c.decodeIfPresent(Double.self, forKey: .gammaGreen) ?? 1.0
+        gammaBlue = try c.decodeIfPresent(Double.self, forKey: .gammaBlue) ?? 1.0
+        gainRed = try c.decodeIfPresent(Double.self, forKey: .gainRed) ?? 1.0
+        gainGreen = try c.decodeIfPresent(Double.self, forKey: .gainGreen) ?? 1.0
+        gainBlue = try c.decodeIfPresent(Double.self, forKey: .gainBlue) ?? 1.0
+    }
+}
+
+public struct EyeCareSchedulePreference: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var scheduleEnabled: Bool
+    public var startHour: Int
+    public var startMinute: Int
+    public var endHour: Int
+    public var endMinute: Int
+    public var transitionMinutes: Int
+    public var targetKelvin: Double
+    public var blueLightSoftening: Double
+
+    public init(
+        enabled: Bool = false,
+        scheduleEnabled: Bool = false,
+        startHour: Int = 21,
+        startMinute: Int = 0,
+        endHour: Int = 7,
+        endMinute: Int = 0,
+        transitionMinutes: Int = 30,
+        targetKelvin: Double = 3800,
+        blueLightSoftening: Double = 0.15
+    ) {
+        self.enabled = enabled
+        self.scheduleEnabled = scheduleEnabled
+        self.startHour = startHour
+        self.startMinute = startMinute
+        self.endHour = endHour
+        self.endMinute = endMinute
+        self.transitionMinutes = transitionMinutes
+        self.targetKelvin = targetKelvin
+        self.blueLightSoftening = blueLightSoftening
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, scheduleEnabled, startHour, startMinute, endHour, endMinute, transitionMinutes, targetKelvin, blueLightSoftening
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        scheduleEnabled = try c.decodeIfPresent(Bool.self, forKey: .scheduleEnabled) ?? false
+        startHour = try c.decodeIfPresent(Int.self, forKey: .startHour) ?? 21
+        startMinute = try c.decodeIfPresent(Int.self, forKey: .startMinute) ?? 0
+        endHour = try c.decodeIfPresent(Int.self, forKey: .endHour) ?? 7
+        endMinute = try c.decodeIfPresent(Int.self, forKey: .endMinute) ?? 0
+        transitionMinutes = try c.decodeIfPresent(Int.self, forKey: .transitionMinutes) ?? 30
+        targetKelvin = try c.decodeIfPresent(Double.self, forKey: .targetKelvin) ?? 3800
+        blueLightSoftening = try c.decodeIfPresent(Double.self, forKey: .blueLightSoftening) ?? 0.15
+    }
+}
+
+public struct AmbientCameraPreference: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var autoBrightnessEnabled: Bool
+    public var trueToneEnabled: Bool
+    public var sampleIntervalSeconds: Int
+    public var preferredCameraUniqueID: String?
+    public var brightnessSensitivity: Double
+    public var trueToneStrength: Double
+
+    public init(
+        enabled: Bool = false,
+        autoBrightnessEnabled: Bool = true,
+        trueToneEnabled: Bool = true,
+        sampleIntervalSeconds: Int = 30,
+        preferredCameraUniqueID: String? = nil,
+        brightnessSensitivity: Double = 1.0,
+        trueToneStrength: Double = 0.65
+    ) {
+        self.enabled = enabled
+        self.autoBrightnessEnabled = autoBrightnessEnabled
+        self.trueToneEnabled = trueToneEnabled
+        self.sampleIntervalSeconds = sampleIntervalSeconds
+        self.preferredCameraUniqueID = preferredCameraUniqueID
+        self.brightnessSensitivity = brightnessSensitivity
+        self.trueToneStrength = trueToneStrength
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, autoBrightnessEnabled, trueToneEnabled, sampleIntervalSeconds, preferredCameraUniqueID, brightnessSensitivity, trueToneStrength
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        autoBrightnessEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoBrightnessEnabled) ?? true
+        trueToneEnabled = try c.decodeIfPresent(Bool.self, forKey: .trueToneEnabled) ?? true
+        sampleIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .sampleIntervalSeconds) ?? 30
+        preferredCameraUniqueID = try c.decodeIfPresent(String.self, forKey: .preferredCameraUniqueID)
+        brightnessSensitivity = try c.decodeIfPresent(Double.self, forKey: .brightnessSensitivity) ?? 1.0
+        trueToneStrength = try c.decodeIfPresent(Double.self, forKey: .trueToneStrength) ?? 0.65
+    }
+}
+
+public enum PerAppColorMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case colorAccuratePassthrough
+    case custom
+
+    public var title: String {
+        switch self {
+        case .colorAccuratePassthrough: return "色彩准确直通（暂停护眼与原彩）"
+        case .custom: return "自定义专属调色"
+        }
+    }
+}
+
+public struct PerAppColorRule: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public var bundleID: String
+    public var appName: String
+    public var enabled: Bool
+    public var mode: PerAppColorMode
+    public var colorTemperatureKelvin: Double
+    public var brightnessOffset: Double
+    public var imageAdjustment: ImageAdjustmentPreference
+    public var iccProfilePath: String?
+
+    public init(
+        id: UUID = UUID(),
+        bundleID: String,
+        appName: String,
+        enabled: Bool = true,
+        mode: PerAppColorMode = .colorAccuratePassthrough,
+        colorTemperatureKelvin: Double = 6500,
+        brightnessOffset: Double = 0.0,
+        imageAdjustment: ImageAdjustmentPreference = ImageAdjustmentPreference(),
+        iccProfilePath: String? = nil
+    ) {
+        self.id = id
+        self.bundleID = bundleID
+        self.appName = appName
+        self.enabled = enabled
+        self.mode = mode
+        self.colorTemperatureKelvin = colorTemperatureKelvin
+        self.brightnessOffset = brightnessOffset
+        self.imageAdjustment = imageAdjustment
+        self.iccProfilePath = iccProfilePath
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, bundleID, appName, enabled, mode, colorTemperatureKelvin, brightnessOffset, imageAdjustment, iccProfilePath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        bundleID = try c.decode(String.self, forKey: .bundleID)
+        appName = try c.decodeIfPresent(String.self, forKey: .appName) ?? bundleID
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        mode = try c.decodeIfPresent(PerAppColorMode.self, forKey: .mode) ?? .colorAccuratePassthrough
+        colorTemperatureKelvin = try c.decodeIfPresent(Double.self, forKey: .colorTemperatureKelvin) ?? 6500
+        brightnessOffset = try c.decodeIfPresent(Double.self, forKey: .brightnessOffset) ?? 0.0
+        imageAdjustment = try c.decodeIfPresent(ImageAdjustmentPreference.self, forKey: .imageAdjustment) ?? ImageAdjustmentPreference()
+        iccProfilePath = try c.decodeIfPresent(String.self, forKey: .iccProfilePath)
+    }
+}
+
+public struct CustomInputSourceItem: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var vcpValue: UInt16
+
+    public init(id: UUID = UUID(), name: String, vcpValue: UInt16) {
+        self.id = id
+        self.name = name
+        self.vcpValue = vcpValue
+    }
+}
+
+public struct MiniMaxPreference: Codable, Equatable, Sendable {
+    public static let defaultBaseURL = "https://api.minimax.chat/v1/chat/completions"
+    public static let defaultModelName = "MiniMax-M4"
+
+    public var enabled: Bool
+    public var baseURL: String
+    public var modelName: String
+
+    public init(
+        enabled: Bool = false,
+        baseURL: String = MiniMaxPreference.defaultBaseURL,
+        modelName: String = MiniMaxPreference.defaultModelName
+    ) {
+        self.enabled = enabled
+        self.baseURL = baseURL
+        self.modelName = modelName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, baseURL, modelName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        let rawURL = try c.decodeIfPresent(String.self, forKey: .baseURL)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        baseURL = (rawURL?.isEmpty == false ? rawURL! : Self.defaultBaseURL)
+        let rawModel = try c.decodeIfPresent(String.self, forKey: .modelName)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        modelName = (rawModel?.isEmpty == false ? rawModel! : Self.defaultModelName)
+    }
+}
+
 public struct DisplayPreference: Codable, Equatable, Sendable {
     public var softwareBrightness: Double
     public var colorTemperatureKelvin: Double
@@ -138,6 +407,9 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
     public var preferredHiDPIHeight: Int?
     public var customHiDPIResolutions: [CustomLogicalResolution]
     public var combinedBrightnessEnabled: Bool
+    public var imageAdjustment: ImageAdjustmentPreference
+    public var favoriteModeKeys: [String]
+    public var customInputSources: [CustomInputSourceItem]
 
     public init(
         softwareBrightness: Double = 1.0,
@@ -148,7 +420,10 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         preferredHiDPIWidth: Int? = nil,
         preferredHiDPIHeight: Int? = nil,
         customHiDPIResolutions: [CustomLogicalResolution] = [],
-        combinedBrightnessEnabled: Bool = true
+        combinedBrightnessEnabled: Bool = true,
+        imageAdjustment: ImageAdjustmentPreference = ImageAdjustmentPreference(),
+        favoriteModeKeys: [String] = [],
+        customInputSources: [CustomInputSourceItem] = []
     ) {
         self.softwareBrightness = softwareBrightness
         self.colorTemperatureKelvin = colorTemperatureKelvin
@@ -159,6 +434,9 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         self.preferredHiDPIHeight = preferredHiDPIHeight
         self.customHiDPIResolutions = customHiDPIResolutions
         self.combinedBrightnessEnabled = combinedBrightnessEnabled
+        self.imageAdjustment = imageAdjustment
+        self.favoriteModeKeys = favoriteModeKeys
+        self.customInputSources = customInputSources
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -171,6 +449,9 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         case preferredHiDPIHeight
         case customHiDPIResolutions
         case combinedBrightnessEnabled
+        case imageAdjustment
+        case favoriteModeKeys
+        case customInputSources
     }
 
     public init(from decoder: Decoder) throws {
@@ -184,6 +465,9 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         preferredHiDPIHeight = try container.decodeIfPresent(Int.self, forKey: .preferredHiDPIHeight)
         customHiDPIResolutions = try container.decodeIfPresent([CustomLogicalResolution].self, forKey: .customHiDPIResolutions) ?? []
         combinedBrightnessEnabled = try container.decodeIfPresent(Bool.self, forKey: .combinedBrightnessEnabled) ?? true
+        imageAdjustment = try container.decodeIfPresent(ImageAdjustmentPreference.self, forKey: .imageAdjustment) ?? ImageAdjustmentPreference()
+        favoriteModeKeys = try container.decodeIfPresent([String].self, forKey: .favoriteModeKeys) ?? []
+        customInputSources = try container.decodeIfPresent([CustomInputSourceItem].self, forKey: .customInputSources) ?? []
     }
 }
 
@@ -353,6 +637,10 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var shortcutMapping: ShortcutMappingPreference = ShortcutMappingPreference()
     public var showMenuBarIcon: Bool = true
     public var showDockIcon: Bool = false
+    public var eyeCare: EyeCareSchedulePreference = EyeCareSchedulePreference()
+    public var ambientCamera: AmbientCameraPreference = AmbientCameraPreference()
+    public var perAppColorRules: [PerAppColorRule] = []
+    public var miniMax: MiniMaxPreference = MiniMaxPreference()
     public var update: UpdatePreference = UpdatePreference()
 
     public init() {}
@@ -370,6 +658,10 @@ public struct Configuration: Codable, Equatable, Sendable {
         case shortcutMapping
         case showMenuBarIcon
         case showDockIcon
+        case eyeCare
+        case ambientCamera
+        case perAppColorRules
+        case miniMax
         case update
     }
 
@@ -394,10 +686,16 @@ public struct Configuration: Codable, Equatable, Sendable {
         displayPreferences = try container.decodeIfPresent([String: DisplayPreference].self, forKey: .displayPreferences) ?? [:]
         mouseScroll = try container.decodeIfPresent(MouseScrollPreference.self, forKey: .mouseScroll) ?? MouseScrollPreference()
         singleKeyMappings = try container.decodeIfPresent([SingleKeyRule].self, forKey: .singleKeyMappings) ?? SingleKeyRule.defaultMacLayout
-        singleKeyMappingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singleKeyMappingEnabled) ?? false
+        // 兼容旧配置热更新迁移：旧版未写入 singleKeyMappingEnabled 字段时，按 preferredMode == .windows 且已选设备自动继承开启
+        let decodedSingleKeyEnabled = try container.decodeIfPresent(Bool.self, forKey: .singleKeyMappingEnabled)
+        singleKeyMappingEnabled = decodedSingleKeyEnabled ?? (preferredMode == .windows && selectedDevice != nil)
         shortcutMapping = try container.decodeIfPresent(ShortcutMappingPreference.self, forKey: .shortcutMapping) ?? ShortcutMappingPreference()
         showMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
         showDockIcon = try container.decodeIfPresent(Bool.self, forKey: .showDockIcon) ?? false
+        eyeCare = try container.decodeIfPresent(EyeCareSchedulePreference.self, forKey: .eyeCare) ?? EyeCareSchedulePreference()
+        ambientCamera = try container.decodeIfPresent(AmbientCameraPreference.self, forKey: .ambientCamera) ?? AmbientCameraPreference()
+        perAppColorRules = try container.decodeIfPresent([PerAppColorRule].self, forKey: .perAppColorRules) ?? []
+        miniMax = try container.decodeIfPresent(MiniMaxPreference.self, forKey: .miniMax) ?? MiniMaxPreference()
         update = try container.decodeIfPresent(UpdatePreference.self, forKey: .update) ?? UpdatePreference()
     }
 }

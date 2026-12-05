@@ -30,6 +30,7 @@ final class DisplayManager {
     private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
     private var ddcBrightnessCache: [CGDirectDisplayID: Double] = [:]
     private var ddcContrastCache: [CGDirectDisplayID: (supported: Bool, value: Double)] = [:]
+    private var modeMetadataCache: [CGDirectDisplayID: [Int32: SkyLightDisplayService.MPModeMetadata]] = [:]
 
     private static let reconfigCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
         guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
@@ -79,6 +80,7 @@ final class DisplayManager {
                 self.ddcController.invalidateCache()
                 self.ddcSupportCache = self.ddcSupportCache.filter { currentSet.contains($0.key) }
                 self.appliedColorSignature = self.appliedColorSignature.filter { currentSet.contains($0.key) }
+                self.modeMetadataCache = self.modeMetadataCache.filter { currentSet.contains($0.key) }
             }
             self.onDisplaysChanged(topologyChanged)
         }
@@ -155,15 +157,20 @@ final class DisplayManager {
                 displayID: displayID
             )
             let validHzSet = extractValidPhysicalRefreshRatesHz(modes: allCGModes, nativeSize: nativeSize)
-            let skyLightModes = isBuiltIn ? [] : skyLight.usableModes(for: displayID, validRefreshRatesHz: validHzSet)
+            let skyLightModes = skyLight.usableModes(for: displayID, validRefreshRatesHz: isBuiltIn ? [] : validHzSet)
+
+            if probeDDC || modeMetadataCache[displayID] == nil {
+                modeMetadataCache[displayID] = skyLight.fetchModeMetadata(for: displayID)
+            }
+            let modeMeta = modeMetadataCache[displayID] ?? [:]
 
             var mergedDescriptors = cgDescriptors
             mergedDescriptors.append(contentsOf: skyLightModes.map(\.descriptor))
 
-            let activeSLMode = isBuiltIn ? nil : (
-                skyLight.currentMode(for: displayID)
-                    ?? skyLight.activeSkyLightMode(for: displayID, ioDisplayModeID: currentCGMode?.ioDisplayModeID)
-            )
+            let activeSLMode = skyLight.currentMode(for: displayID)
+                ?? skyLight.activeSkyLightMode(for: displayID, ioDisplayModeID: currentCGMode?.ioDisplayModeID)
+            let currentIsVRR = activeSLMode.flatMap { modeMeta[$0.modeNumber]?.isVariableRefreshRate } ?? false
+            let currentBitsPerSample = activeSLMode?.bitsPerSample ?? 8
 
             let currentLogicalW = currentCGMode?.width ?? activeSLMode?.logicalWidth ?? CGDisplayPixelsWide(displayID)
             let currentLogicalH = currentCGMode?.height ?? activeSLMode?.logicalHeight ?? CGDisplayPixelsHigh(displayID)
@@ -209,8 +216,23 @@ final class DisplayManager {
             let refreshOptions = buildRefreshOptions(
                 cgModes: allCGModes,
                 skyLightModes: skyLightModes,
+                modeMeta: modeMeta,
+                activeModeNumber: activeSLMode?.modeNumber,
                 currentDescriptor: currentDescriptor
             )
+            let modeItems = buildModeItems(
+                skyLightModes: skyLightModes,
+                cgModes: allCGModes,
+                modeMeta: modeMeta,
+                activeModeNumber: activeSLMode?.modeNumber,
+                currentDescriptor: currentDescriptor
+            )
+            let colorDepthOptions = buildColorDepthOptions(
+                skyLightModes: skyLightModes,
+                currentDescriptor: currentDescriptor
+            )
+            let rotationDegrees = skyLight.currentRotationDegrees(for: displayID)
+            let underscanRatio = isBuiltIn ? nil : skyLight.getUnderscan(for: displayID)
             let sizeMM = CGDisplayScreenSize(displayID)
             let canSoftReconnect = !isBuiltIn && skyLight.canSoftReconnect(displayID: displayID)
 
@@ -242,6 +264,7 @@ final class DisplayManager {
                 backingPixelWidth: currentDescriptor.pixelWidth,
                 backingPixelHeight: currentDescriptor.pixelHeight,
                 refreshRate: currentDescriptor.refreshRate,
+                currentIsVariableRefresh: currentIsVRR,
                 physicalSizeMM: sizeMM,
                 isCurrentlyHiDPI: currentDescriptor.isNativeHiDPI,
                 canSoftReconnect: canSoftReconnect,
@@ -250,6 +273,12 @@ final class DisplayManager {
                 supportsDDCContrast: contrastState.supported,
                 ddcContrast: contrastState.value,
                 refreshOptions: refreshOptions,
+                modeItems: modeItems,
+                colorDepthOptions: colorDepthOptions,
+                currentBitsPerSample: currentBitsPerSample,
+                rotationDegrees: rotationDegrees,
+                canRotate: !isBuiltIn && skyLight.canSetRotation,
+                underscanRatio: underscanRatio,
                 hiDPIEvaluation: evaluation,
                 overrideStatus: overrideStatus,
                 colorAdjustEnabled: pref.colorAdjustEnabled,
@@ -257,37 +286,6 @@ final class DisplayManager {
                 gammaAdjust: pref.gammaAdjust
             )
             displays.append(info)
-
-            let swBrightness = effectiveSoftwareBrightness(
-                mode: brightnessMode,
-                displayBrightness: brightnessValue
-            )
-            let needsSoftwareLUT = swBrightness < 0.995 || pref.colorAdjustEnabled
-            let signature = makeColorSignature(
-                needsSoftwareLUT: needsSoftwareLUT,
-                softwareBrightness: swBrightness,
-                preference: pref
-            )
-            if needsSoftwareLUT {
-                if appliedColorSignature[displayID] != signature {
-                    appliedColorSignature[displayID] = signature
-                    colorService.applySoftwareAdjustments(
-                        displayID: displayID,
-                        softwareBrightness: swBrightness,
-                        colorAdjustEnabled: pref.colorAdjustEnabled,
-                        kelvin: pref.colorTemperatureKelvin,
-                        gamma: pref.gammaAdjust
-                    )
-                }
-            } else if appliedColorSignature.removeValue(forKey: displayID) != nil {
-                colorService.applySoftwareAdjustments(
-                    displayID: displayID,
-                    softwareBrightness: 1.0,
-                    colorAdjustEnabled: false,
-                    kelvin: ColorTemperatureMath.neutralKelvin,
-                    gamma: 1.0
-                )
-            }
         }
 
         return displays.sorted {
@@ -406,6 +404,149 @@ final class DisplayManager {
         }
     }
 
+    func setDDCValue(code: UInt8, normalizedValue: Double, for displayID: CGDirectDisplayID, commit: Bool = true) {
+        let clamped = min(max(normalizedValue, 0.0), 1.0)
+        let ddcVal = UInt16((clamped * 100.0).rounded())
+        if commit {
+            ddcController.writeVCPFinal(displayID: displayID, code: code, value: ddcVal)
+        } else {
+            ddcController.writeVCPDebounced(displayID: displayID, code: code, value: ddcVal)
+        }
+    }
+
+    func readDDCAdvancedState(for displayID: CGDirectDisplayID, completion: @escaping @Sendable (DDCAdvancedState) -> Void) {
+        let codes: [UInt8] = [
+            DDCController.vcpRedGain,
+            DDCController.vcpGreenGain,
+            DDCController.vcpBlueGain,
+            DDCController.vcpRedBlackLevel,
+            DDCController.vcpGreenBlackLevel,
+            DDCController.vcpBlueBlackLevel,
+            DDCController.vcpInputSource
+        ]
+        ddcController.readMultiVCP(displayID: displayID, codes: codes) { result in
+            func ratio(_ code: UInt8, fallback: Double) -> Double {
+                guard let pair = result[code], pair.max > 0 else { return fallback }
+                return min(max(Double(pair.current) / Double(pair.max), 0.0), 1.0)
+            }
+            let state = DDCAdvancedState(
+                isLoaded: true,
+                redGain: ratio(DDCController.vcpRedGain, fallback: 0.5),
+                greenGain: ratio(DDCController.vcpGreenGain, fallback: 0.5),
+                blueGain: ratio(DDCController.vcpBlueGain, fallback: 0.5),
+                redBlackLevel: ratio(DDCController.vcpRedBlackLevel, fallback: 0.5),
+                greenBlackLevel: ratio(DDCController.vcpGreenBlackLevel, fallback: 0.5),
+                blueBlackLevel: ratio(DDCController.vcpBlueBlackLevel, fallback: 0.5),
+                currentInputSource: result[DDCController.vcpInputSource]?.current
+            )
+            completion(state)
+        }
+    }
+
+    func selectDDCInputSource(_ value: UInt16, for displayID: CGDirectDisplayID, completion: (@Sendable (Bool) -> Void)? = nil) {
+        ddcController.writeVCPImmediate(displayID: displayID, code: DDCController.vcpInputSource, value: value, completion: completion)
+    }
+
+    func setDDCPowerMode(_ value: UInt16, for displayID: CGDirectDisplayID, completion: (@Sendable (Bool) -> Void)? = nil) {
+        ddcController.writeVCPImmediate(displayID: displayID, code: DDCController.vcpPowerMode, value: value, completion: completion)
+    }
+
+    func performDDCFactoryReset(for displayID: CGDirectDisplayID, completion: (@Sendable (Bool) -> Void)? = nil) {
+        ddcController.writeVCPImmediate(displayID: displayID, code: DDCController.vcpFactoryReset, value: 1, completion: completion)
+    }
+
+    func applyResolvedColorOutput(_ output: EffectiveColorOutput, for display: DisplayInfo) {
+        colorService.applyAppICCProfileIfNeeded(targetPath: output.preferredICCPath, for: display.id)
+
+        let lutSignature = [
+            String(format: "%.3f", output.softwareBrightness),
+            String(format: "%.3f", output.contrast),
+            String(format: "%.3f", output.gain),
+            String(format: "%.3f", output.gamma),
+            String(format: "%.3f-%.3f-%.3f", output.gammaRGB.red, output.gammaRGB.green, output.gammaRGB.blue),
+            String(format: "%.3f-%.3f-%.3f", output.gainRGB.red, output.gainRGB.green, output.gainRGB.blue),
+            String(format: "%.0f", output.kelvin),
+            String(format: "%.3f-%.3f-%.3f", output.ambientTrueToneGain.red, output.ambientTrueToneGain.green, output.ambientTrueToneGain.blue)
+        ].joined(separator: "|")
+
+        let lut = output.buildLUT(entries: 256)
+        if !lut.isIdentity {
+            guard appliedColorSignature[display.id] != lutSignature else { return }
+            appliedColorSignature[display.id] = lutSignature
+        } else {
+            guard appliedColorSignature.removeValue(forKey: display.id) != nil else { return }
+        }
+        colorService.applyEffectiveColorOutput(output, to: display.id)
+    }
+
+    func setRefreshOption(_ option: DisplayRefreshOption, for display: DisplayInfo) -> Bool {
+        if let modeNumber = option.modeNumber {
+            return skyLight.switchToExactMode(displayID: display.id, modeNumber: modeNumber)
+        }
+        return setRefreshRate(option.refreshRate, for: display)
+    }
+
+    func applyDisplayModeItem(_ item: DisplayModeItem, for display: DisplayInfo) async -> HiDPIActivationOutcome {
+        let previousSnapshot = captureSnapshot(for: display.id)
+        if let modeNumber = item.modeNumber, skyLight.applyRawMode(displayID: display.id, modeNumber: modeNumber) {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if let actual = readActualCurrentMode(for: display.id),
+               actual.logicalWidth == item.logicalWidth && actual.logicalHeight == item.logicalHeight {
+                return HiDPIActivationOutcome(
+                    displayID: display.id,
+                    displayName: display.name,
+                    message: "已切换至 \(item.logicalWidth) × \(item.logicalHeight)（\(item.refreshTag) · \(item.bitsPerSample)bit）。",
+                    requiresUserConfirmation: true,
+                    appliedDescriptor: actual,
+                    previousSnapshot: previousSnapshot
+                )
+            }
+        }
+
+        if await switchDisplayModeVerified(
+            displayID: display.id,
+            nativeWidth: display.nativePixelWidth,
+            nativeHeight: display.nativePixelHeight,
+            logicalWidth: item.logicalWidth,
+            logicalHeight: item.logicalHeight,
+            hiDPI: item.isHiDPI,
+            preferredRefreshRate: item.refreshRate
+        ) {
+            return HiDPIActivationOutcome(
+                displayID: display.id,
+                displayName: display.name,
+                message: "已切换至 \(item.logicalWidth) × \(item.logicalHeight)。",
+                requiresUserConfirmation: true,
+                appliedDescriptor: readActualCurrentMode(for: display.id),
+                previousSnapshot: previousSnapshot
+            )
+        }
+
+        if let previousSnapshot {
+            _ = await restoreSnapshot(previousSnapshot, for: display.id)
+        }
+        return HiDPIActivationOutcome(
+            displayID: display.id,
+            displayName: display.name,
+            message: "切换显示模式 \(item.logicalWidth) × \(item.logicalHeight) 未通过校验，已保留原显示设置。",
+            requiresUserConfirmation: false,
+            appliedDescriptor: readActualCurrentMode(for: display.id),
+            previousSnapshot: nil
+        )
+    }
+
+    func setColorDepth(bitsPerSample: Int, for displayID: CGDirectDisplayID) -> Bool {
+        skyLight.switchColorDepth(displayID: displayID, bitsPerSample: bitsPerSample)
+    }
+
+    func setRotation(degrees: Int, for displayID: CGDirectDisplayID) -> Bool {
+        skyLight.setRotation(displayID: displayID, degrees: degrees)
+    }
+
+    func setUnderscan(_ ratio: Double, for displayID: CGDirectDisplayID) -> Bool {
+        skyLight.setUnderscan(displayID: displayID, ratio: ratio)
+    }
+
     func setRefreshRate(_ rate: Double, for display: DisplayInfo) -> Bool {
         return switchDisplayMode(
             displayID: display.id,
@@ -420,7 +561,7 @@ final class DisplayManager {
 
     /// 保持用户当前原有分辨率（如 2560×1440）完全不变，原地开启系统原生 2× HiDPI：
     /// 1. 若当前 WindowServer / SkyLight 模式表已具备该原分辨率 2× 档位，0.2 秒直接切入（免密码、免闪烁）；
-    /// 2. 否则写入 BetterDisplay 同款成对 Override 配置 -> 若双屏在线自动软重连重载 -> 自动切入原分辨率 2× HiDPI。
+    /// 2. 否则写入系统成对 Override 配置 -> 若双屏在线自动软重连重载 -> 自动切入原分辨率 2× HiDPI。
     func enableInPlaceNativeHiDPI(for display: DisplayInfo) async throws -> HiDPIActivationOutcome {
         let targetW = display.inPlaceTargetWidth
         let targetH = display.inPlaceTargetHeight
@@ -1220,9 +1361,50 @@ final class DisplayManager {
     private func buildRefreshOptions(
         cgModes: [CGDisplayMode],
         skyLightModes: [SkyLightDisplayService.SkyLightMode],
+        modeMeta: [Int32: SkyLightDisplayService.MPModeMetadata],
+        activeModeNumber: Int32?,
         currentDescriptor: DisplayModeDescriptor
     ) -> [DisplayRefreshOption] {
-        var rawRates: [Double] = cgModes
+        let matchedSL = skyLightModes.filter {
+            $0.logicalWidth == currentDescriptor.logicalWidth &&
+            $0.logicalHeight == currentDescriptor.logicalHeight &&
+            $0.isHiDPI == currentDescriptor.isNativeHiDPI &&
+            $0.refreshRate > 0
+        }
+
+        if !matchedSL.isEmpty {
+            var seen = Set<String>()
+            var options: [DisplayRefreshOption] = []
+            let sortedSL = matchedSL.sorted { lhs, rhs in
+                let lv = modeMeta[lhs.modeNumber]?.isVariableRefreshRate ?? false
+                let rv = modeMeta[rhs.modeNumber]?.isVariableRefreshRate ?? false
+                if lv != rv { return lv }
+                if abs(lhs.refreshRate - rhs.refreshRate) > 0.5 {
+                    return lhs.refreshRate > rhs.refreshRate
+                }
+                let lhsActive = (lhs.modeNumber == activeModeNumber)
+                let rhsActive = (rhs.modeNumber == activeModeNumber)
+                if lhsActive != rhsActive { return lhsActive }
+                return lhs.depth > rhs.depth
+            }
+            for mode in sortedSL {
+                let meta = modeMeta[mode.modeNumber]
+                let isVar = meta?.isVariableRefreshRate ?? false
+                let rounded = Int(mode.refreshRate.rounded())
+                let key = "\(rounded)-\(isVar ? 1 : 0)"
+                guard seen.insert(key).inserted else { continue }
+                let label = isVar ? (meta?.refreshLabel ?? "\(rounded)Hz (Variable)") : "\(rounded) Hz"
+                options.append(DisplayRefreshOption(
+                    refreshRate: mode.refreshRate,
+                    label: label,
+                    modeNumber: mode.modeNumber,
+                    isVariable: isVar
+                ))
+            }
+            return options
+        }
+
+        let rawRates: [Double] = cgModes
             .filter {
                 $0.width == currentDescriptor.logicalWidth &&
                 $0.height == currentDescriptor.logicalHeight &&
@@ -1230,17 +1412,6 @@ final class DisplayManager {
                 $0.refreshRate > 0
             }
             .map(\.refreshRate)
-
-        if rawRates.isEmpty {
-            rawRates = skyLightModes
-                .filter {
-                    $0.logicalWidth == currentDescriptor.logicalWidth &&
-                    $0.logicalHeight == currentDescriptor.logicalHeight &&
-                    $0.isHiDPI == currentDescriptor.isNativeHiDPI &&
-                    $0.refreshRate > 0
-                }
-                .map(\.refreshRate)
-        }
 
         var seen = Set<Int>()
         var options: [DisplayRefreshOption] = []
@@ -1250,5 +1421,100 @@ final class DisplayManager {
             options.append(DisplayRefreshOption(refreshRate: rate, label: "\(rounded) Hz"))
         }
         return options
+    }
+
+    private func buildModeItems(
+        skyLightModes: [SkyLightDisplayService.SkyLightMode],
+        cgModes: [CGDisplayMode],
+        modeMeta: [Int32: SkyLightDisplayService.MPModeMetadata],
+        activeModeNumber: Int32?,
+        currentDescriptor: DisplayModeDescriptor
+    ) -> [DisplayModeItem] {
+        var seen = Set<String>()
+        var items: [DisplayModeItem] = []
+
+        let sortedSL = skyLightModes
+            .filter { $0.logicalWidth >= 800 && $0.logicalHeight >= 600 }
+            .sorted { lhs, rhs in
+                if lhs.logicalWidth != rhs.logicalWidth { return lhs.logicalWidth > rhs.logicalWidth }
+                if lhs.isHiDPI != rhs.isHiDPI { return lhs.isHiDPI }
+                if lhs.refreshRate != rhs.refreshRate { return lhs.refreshRate > rhs.refreshRate }
+                return lhs.depth > rhs.depth
+            }
+
+        for m in sortedSL {
+            let meta = modeMeta[m.modeNumber]
+            let isVar = meta?.isVariableRefreshRate ?? false
+            let roundedHz = Int(m.refreshRate.rounded())
+            let dedupKey = "\(m.logicalWidth)x\(m.logicalHeight)-\(m.isHiDPI ? 1 : 0)-\(roundedHz)-\(isVar ? 1 : 0)-\(m.bitsPerSample)"
+            guard seen.insert(dedupKey).inserted else { continue }
+
+            let isCurrent = (activeModeNumber == m.modeNumber) || (
+                m.logicalWidth == currentDescriptor.logicalWidth &&
+                m.logicalHeight == currentDescriptor.logicalHeight &&
+                m.isHiDPI == currentDescriptor.isNativeHiDPI &&
+                abs(m.refreshRate - currentDescriptor.refreshRate) < 1.0
+            )
+            let refreshTag = roundedHz > 0 ? (isVar ? "\(roundedHz)Hz VRR" : "\(roundedHz)Hz") : "Auto"
+            items.append(DisplayModeItem(
+                modeNumber: m.modeNumber,
+                logicalWidth: m.logicalWidth,
+                logicalHeight: m.logicalHeight,
+                pixelWidth: m.pixelWidth,
+                pixelHeight: m.pixelHeight,
+                refreshRate: m.refreshRate,
+                bitsPerSample: m.bitsPerSample,
+                isHiDPI: m.isHiDPI,
+                isVariable: isVar,
+                isDefault: meta?.isDefault ?? false,
+                isNative: meta?.isNative ?? false,
+                isCurrent: isCurrent,
+                refreshTag: refreshTag
+            ))
+        }
+
+        if items.isEmpty {
+            for m in cgModes where m.width >= 800 && m.height >= 600 {
+                let isHiDPI = m.pixelWidth > m.width
+                let roundedHz = Int(m.refreshRate.rounded())
+                let dedupKey = "\(m.width)x\(m.height)-\(isHiDPI ? 1 : 0)-\(roundedHz)"
+                guard seen.insert(dedupKey).inserted else { continue }
+                let isCurrent = m.width == currentDescriptor.logicalWidth &&
+                    m.height == currentDescriptor.logicalHeight &&
+                    isHiDPI == currentDescriptor.isNativeHiDPI &&
+                    abs(m.refreshRate - currentDescriptor.refreshRate) < 1.0
+                items.append(DisplayModeItem(
+                    modeNumber: m.ioDisplayModeID,
+                    logicalWidth: m.width,
+                    logicalHeight: m.height,
+                    pixelWidth: m.pixelWidth,
+                    pixelHeight: m.pixelHeight,
+                    refreshRate: m.refreshRate,
+                    bitsPerSample: 8,
+                    isHiDPI: isHiDPI,
+                    isVariable: false,
+                    isDefault: false,
+                    isNative: false,
+                    isCurrent: isCurrent,
+                    refreshTag: roundedHz > 0 ? "\(roundedHz)Hz" : "Auto"
+                ))
+            }
+        }
+
+        return items
+    }
+
+    private func buildColorDepthOptions(
+        skyLightModes: [SkyLightDisplayService.SkyLightMode],
+        currentDescriptor: DisplayModeDescriptor
+    ) -> [DisplayColorDepthOption] {
+        let matching = skyLightModes.filter {
+            $0.logicalWidth == currentDescriptor.logicalWidth &&
+            $0.logicalHeight == currentDescriptor.logicalHeight &&
+            $0.isHiDPI == currentDescriptor.isNativeHiDPI &&
+            abs($0.refreshRate - currentDescriptor.refreshRate) <= 1.5
+        }
+        let bits = Set(matching.map(\.bitsPerSample))
+        return bits.sorted(by: >).map { DisplayColorDepthOption(bitsPerSample: $0) }
     }
 }

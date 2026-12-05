@@ -4,8 +4,22 @@ struct DisplaySectionView: View {
     @Environment(AppState.self) private var state
     @State private var showScaledPresets = false
     @State private var showAdvancedOverride = false
+    @State private var showAllDisplayModes = false
+    @State private var filterHiDPIModesOnly = false
+    @State private var showImageAdjustments = false
+    @State private var showDDCAdvanced = false
+    @State private var showDDCFactoryResetAlert = false
     @State private var customWidthText = ""
     @State private var customHeightText = ""
+    @State private var customInputName = ""
+    @State private var customInputVCPHex = ""
+    @State private var newAppRuleBundleID = ""
+    @State private var newAppRuleName = ""
+    @State private var newAppRuleMode: PerAppColorMode = .colorAccuratePassthrough
+    @State private var miniMaxAPIKeyInput = ""
+    @State private var miniMaxIntentInput = ""
+    @State private var miniMaxSaveBundleID = ""
+    @State private var miniMaxSaveAppName = ""
 
     var body: some View {
         let theme = state.resolvedTheme
@@ -31,6 +45,7 @@ struct DisplaySectionView: View {
                 displaySpecCard(display: display, theme: theme)
                 brightnessAndRefreshCard(display: display, theme: theme)
                 hiDPICard(display: display, theme: theme)
+                smartEyeCareAndAmbientCard(display: display, theme: theme)
                 colorControlCard(display: display, theme: theme)
             }
         }
@@ -72,11 +87,14 @@ struct DisplaySectionView: View {
                     )
                 }
 
-                HStack(spacing: 20) {
+                HStack(spacing: 16) {
                     LabeledContent("屏幕类型", value: "\(display.hardwareTypeLabel)（\(display.arrangementRole.title)）")
                     LabeledContent("物理分辨率", value: display.nativeSummary)
                     LabeledContent("当前逻辑分辨率", value: "\(display.logicalWidth) × \(display.logicalHeight)")
-                    LabeledContent("刷新率", value: display.refreshRate > 0 ? String(format: "%.0f Hz", display.refreshRate.rounded()) : "未知")
+                    LabeledContent(
+                        "刷新率 / 色深",
+                        value: "\(display.refreshRate > 0 ? String(format: "%.0f Hz", display.refreshRate.rounded()) : "Auto")\(display.currentIsVariableRefresh ? " VRR" : "") · \(display.currentBitsPerSample)-bit"
+                    )
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -120,7 +138,7 @@ struct DisplaySectionView: View {
                     .font(.subheadline)
                     Text(
                         combinedEnabled
-                            ? "已开启 BetterDisplay 同款组合亮度：20%–100% 由高速硬件 DDC 平滑调节，0%–20% 自动无缝衔接软件 Gamma 超暗调光。"
+                            ? "已开启组合亮度：20%–100% 由高速硬件 DDC 平滑调节，0%–20% 自动无缝衔接软件 Gamma 超暗调光。"
                             : "当前使用纯 DDC 硬件亮度直通调节（0%–100%）。"
                     )
                     .font(.caption)
@@ -133,21 +151,67 @@ struct DisplaySectionView: View {
 
                 if !display.refreshOptions.isEmpty {
                     Divider()
-                    HStack(spacing: 8) {
-                        Text("刷新率")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("刷新率（支持固定与 VRR 可变刷新率）")
                             .font(.subheadline.weight(.medium))
-                        ForEach(display.refreshOptions) { option in
-                            let isCurrent = abs(option.refreshRate - display.refreshRate) < 0.5
-                            DeskBridgeActionButton(
-                                option.label,
-                                theme: theme,
-                                role: isCurrent ? .primary : .secondary
-                            ) {
-                                state.setRefreshRate(option.refreshRate, for: display)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
+                            ForEach(display.refreshOptions) { option in
+                                let isCurrent = (option.modeNumber != nil)
+                                    ? (abs(option.refreshRate - display.refreshRate) < 0.5 && option.isVariable == display.currentIsVariableRefresh)
+                                    : (abs(option.refreshRate - display.refreshRate) < 0.5)
+                                DeskBridgeActionButton(
+                                    option.label,
+                                    theme: theme,
+                                    role: isCurrent ? .primary : .secondary
+                                ) {
+                                    state.setRefreshOption(option, for: display)
+                                }
+                                .controlSize(.small)
+                                .disabled(state.isApplyingDisplayAction)
                             }
-                            .controlSize(.small)
-                            .disabled(state.isApplyingDisplayAction)
                         }
+                    }
+                }
+
+                if display.colorDepthOptions.count > 1 || display.canRotate {
+                    Divider()
+                    HStack(spacing: 18) {
+                        if display.colorDepthOptions.count > 1 {
+                            HStack(spacing: 6) {
+                                Text("色深")
+                                    .font(.subheadline.weight(.medium))
+                                ForEach(display.colorDepthOptions) { opt in
+                                    DeskBridgeActionButton(
+                                        "\(opt.bitsPerSample) bit",
+                                        theme: theme,
+                                        role: opt.bitsPerSample == display.currentBitsPerSample ? .primary : .secondary
+                                    ) {
+                                        state.setColorDepth(bitsPerSample: opt.bitsPerSample, for: display)
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(state.isApplyingDisplayAction)
+                                }
+                            }
+                        }
+
+                        if display.canRotate {
+                            HStack(spacing: 6) {
+                                Text("屏幕旋转")
+                                    .font(.subheadline.weight(.medium))
+                                ForEach([0, 90, 180, 270], id: \.self) { angle in
+                                    DeskBridgeActionButton(
+                                        "\(angle)°",
+                                        theme: theme,
+                                        role: display.rotationDegrees == angle ? .primary : .secondary
+                                    ) {
+                                        state.setRotation(degrees: angle, for: display)
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(state.isApplyingDisplayAction)
+                                }
+                            }
+                        }
+                        Spacer()
                     }
                 }
             }
@@ -275,6 +339,13 @@ struct DisplaySectionView: View {
                     .foregroundStyle(.secondary)
                 }
             }
+
+            DisclosureGroup("全部显示模式与收藏（共 \(display.modeItems.count) 项 · 含 VRR / 位深）", isExpanded: $showAllDisplayModes) {
+                fullDisplayModesSection(display: display, theme: theme)
+                    .padding(.top, 8)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
 
             DisclosureGroup("高级 Override 配置与卸载管理", isExpanded: $showAdvancedOverride) {
                 advancedOverrideSection(display: display, theme: theme)
@@ -464,12 +535,18 @@ struct DisplaySectionView: View {
 
     private func colorControlCard(display: DisplayInfo, theme: ResolvedTheme) -> some View {
         let profiles = state.colorProfilesByDisplay[display.id] ?? []
+        let displayPref = state.configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        let adj = displayPref.imageAdjustment
+        let ddcState = state.ddcAdvancedByDisplay[display.id] ?? DDCAdvancedState()
 
         return DeskBridgeCard(theme: theme) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("色彩与描述文件")
+                    Text("色彩、图像调整与硬件 DDC")
                         .font(.headline)
+                    if let sourceBadge = state.activeColorSourceByDisplay[display.id]?.badgeTitle {
+                        DeskBridgeStatusBadge(text: sourceBadge, tint: .orange, theme: theme)
+                    }
                     Spacer()
                     DeskBridgeActionButton("还原默认色彩", theme: theme, role: .secondary) {
                         state.resetColor(for: display)
@@ -563,10 +640,128 @@ struct DisplaySectionView: View {
                             onPreview: { state.previewColorAdjustment(for: display, gamma: $0) },
                             onCommit: { state.updateColorAdjustment(for: display, gamma: $0) }
                         )
+                    }
+                }
 
-                        Text("提示：开启软件色温时会接管系统色彩查找表；若同时开启系统「夜览」，建议关闭此处微调以避免冲突。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                Divider()
+
+                DisclosureGroup("专业图像调整（对比度 / 增益 / RGB 分通道伽马增益 / 欠扫描）", isExpanded: $showImageAdjustments) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        DebouncedDisplaySlider(
+                            externalValue: adj.contrast,
+                            range: -0.40...0.40,
+                            step: 0.02,
+                            title: "软件对比度",
+                            titleWidth: 88,
+                            formatText: { String(format: "%+.0f%%", $0 * 100) },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.contrast = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.contrast = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gain,
+                            range: 0.60...1.30,
+                            step: 0.02,
+                            title: "总增益",
+                            titleWidth: 88,
+                            formatText: { "\(Int(($0 * 100).rounded()))%" },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gain = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gain = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gammaRed,
+                            range: 0.60...1.40,
+                            step: 0.02,
+                            title: "伽马（红）",
+                            titleWidth: 88,
+                            formatText: { String(format: "%.2f", $0) },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gammaRed = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gammaRed = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gammaGreen,
+                            range: 0.60...1.40,
+                            step: 0.02,
+                            title: "伽马（绿）",
+                            titleWidth: 88,
+                            formatText: { String(format: "%.2f", $0) },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gammaGreen = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gammaGreen = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gammaBlue,
+                            range: 0.60...1.40,
+                            step: 0.02,
+                            title: "伽马（蓝）",
+                            titleWidth: 88,
+                            formatText: { String(format: "%.2f", $0) },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gammaBlue = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gammaBlue = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gainRed,
+                            range: 0.60...1.30,
+                            step: 0.02,
+                            title: "增益（红）",
+                            titleWidth: 88,
+                            formatText: { "\(Int(($0 * 100).rounded()))%" },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gainRed = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gainRed = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gainGreen,
+                            range: 0.60...1.30,
+                            step: 0.02,
+                            title: "增益（绿）",
+                            titleWidth: 88,
+                            formatText: { "\(Int(($0 * 100).rounded()))%" },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gainGreen = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gainGreen = v } }
+                        )
+                        DebouncedDisplaySlider(
+                            externalValue: adj.gainBlue,
+                            range: 0.60...1.30,
+                            step: 0.02,
+                            title: "增益（蓝）",
+                            titleWidth: 88,
+                            formatText: { "\(Int(($0 * 100).rounded()))%" },
+                            onPreview: { v in state.previewImageAdjustment(for: display) { $0.gainBlue = v } },
+                            onCommit: { v in state.updateImageAdjustment(for: display) { $0.gainBlue = v } }
+                        )
+
+                        if let underscan = display.underscanRatio {
+                            DebouncedDisplaySlider(
+                                externalValue: underscan,
+                                range: 0.85...1.0,
+                                step: 0.01,
+                                title: "欠扫描",
+                                titleWidth: 88,
+                                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                                onPreview: { state.previewUnderscan($0, for: display) },
+                                onCommit: { state.setUnderscan($0, for: display) }
+                            )
+                        }
+
+                        DeskBridgeActionButton("重置图像调整", theme: theme, role: .secondary) {
+                            state.updateImageAdjustment(for: display) { $0 = ImageAdjustmentPreference() }
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if !display.isBuiltIn {
+                    DisclosureGroup("完整 DDC 硬件控制与输入源切换（RGB 增益 / 黑电平 / 电源 / 输入源）", isExpanded: $showDDCAdvanced) {
+                        ddcAdvancedSection(display: display, ddcState: ddcState, customInputs: displayPref.customInputSources, theme: theme)
+                            .padding(.top, 8)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .onChange(of: showDDCAdvanced) { _, expanded in
+                        if expanded && !ddcState.isLoaded {
+                            state.loadDDCAdvancedState(for: display)
+                        }
                     }
                 }
             }
@@ -574,10 +769,609 @@ struct DisplaySectionView: View {
         .onAppear {
             state.loadColorProfilesIfNeeded(for: display.id)
         }
+        .alert("确认重置显示器硬件出厂设置？", isPresented: $showDDCFactoryResetAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认重置", role: .destructive) {
+                state.performDDCFactoryReset(for: display)
+            }
+        } message: {
+            Text("该操作将向「\(display.name)」发送 DDC 0x04 出厂重置指令，可能会重置显示器自身的 OSD 亮度、色温与语言设定。")
+        }
+    }
+
+    @ViewBuilder
+    private func fullDisplayModesSection(display: DisplayInfo, theme: ResolvedTheme) -> some View {
+        let favKeys = Set(state.configuration.displayPreferences[display.storageKey]?.favoriteModeKeys ?? [])
+        let visibleModes = display.modeItems.filter { item in
+            (!filterHiDPIModesOnly || item.isHiDPI)
+        }
+        let sortedModes = visibleModes.sorted { lhs, rhs in
+            let lFav = favKeys.contains(lhs.favoriteKey)
+            let rFav = favKeys.contains(rhs.favoriteKey)
+            if lFav != rFav { return lFav }
+            if lhs.isCurrent != rhs.isCurrent { return lhs.isCurrent }
+            return false
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Toggle("仅显示 HiDPI 模式", isOn: $filterHiDPIModesOnly)
+                Spacer()
+                Text("D=默认  N=原生  C=当前")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(sortedModes) { item in
+                        let isFav = favKeys.contains(item.favoriteKey)
+                        HStack(spacing: 8) {
+                            Button {
+                                state.toggleFavoriteMode(item, for: display)
+                            } label: {
+                                Image(systemName: isFav ? "star.fill" : "star")
+                                    .foregroundStyle(isFav ? .yellow : .secondary)
+                            }
+                            .buttonStyle(.plain)
+
+                            Text(item.isCurrent ? "C" : (item.isNative ? "N" : (item.isDefault ? "D" : "·")))
+                                .font(.caption2.monospaced().weight(.bold))
+                                .frame(width: 18, height: 18)
+                                .background(item.isCurrent ? Color.accentColor : Color.primary.opacity(0.08), in: Circle())
+                                .foregroundStyle(item.isCurrent ? .white : .secondary)
+
+                            Text("\(item.logicalWidth)×\(item.logicalHeight)")
+                                .font(.subheadline.monospacedDigit().weight(item.isCurrent ? .semibold : .regular))
+                                .foregroundStyle(.primary)
+
+                            if item.isHiDPI {
+                                Image(systemName: "sparkles")
+                                    .font(.caption2)
+                                    .foregroundStyle(.teal)
+                            }
+
+                            Spacer()
+
+                            Group {
+                                Text(item.aspectLabel)
+                                Text(item.refreshTag)
+                                Text("\(item.bitsPerSample)bit")
+                            }
+                            .font(.caption2.monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+
+                            Button(item.isCurrent ? "当前" : "切换") {
+                                Task { await state.applyDisplayModeItem(item, for: display) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(item.isCurrent || state.isApplyingDisplayAction)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(item.isCurrent ? Color.accentColor.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+            .frame(maxHeight: 240)
+        }
+    }
+
+    @ViewBuilder
+    private func smartEyeCareAndAmbientCard(display: DisplayInfo, theme: ResolvedTheme) -> some View {
+        let eyeCare = state.configuration.eyeCare
+        let ambient = state.configuration.ambientCamera
+
+        DeskBridgeCard(theme: theme) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("智能护眼、原彩与按 App 调色")
+                        .font(.headline)
+                    Spacer()
+                    if let badge = state.activeColorSourceByDisplay[display.id]?.badgeTitle {
+                        DeskBridgeStatusBadge(text: badge, tint: .teal, theme: theme)
+                    } else {
+                        DeskBridgeStatusBadge(text: "常规标准", tint: .secondary, theme: theme)
+                    }
+                }
+
+                // 1. 护眼与定时护眼
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("启用护眼模式（滤蓝光柔和暖色）", isOn: Binding(
+                        get: { eyeCare.enabled },
+                        set: { enabled in state.updateEyeCare { $0.enabled = enabled } }
+                    ))
+                    .font(.subheadline.weight(.medium))
+
+                    if eyeCare.enabled {
+                        Toggle("按时间段定时自动开启（支持平滑过渡）", isOn: Binding(
+                            get: { eyeCare.scheduleEnabled },
+                            set: { on in state.updateEyeCare { $0.scheduleEnabled = on } }
+                        ))
+                        .font(.caption)
+
+                        if eyeCare.scheduleEnabled {
+                            HStack(spacing: 12) {
+                                Picker("开始时间", selection: Binding(
+                                    get: { eyeCare.startHour },
+                                    set: { h in state.updateEyeCare { $0.startHour = h } }
+                                )) {
+                                    ForEach(0..<24, id: \.self) { hour in
+                                        Text(String(format: "%02d:00", hour)).tag(hour)
+                                    }
+                                }
+                                .frame(maxWidth: 150)
+
+                                Picker("结束时间", selection: Binding(
+                                    get: { eyeCare.endHour },
+                                    set: { h in state.updateEyeCare { $0.endHour = h } }
+                                )) {
+                                    ForEach(0..<24, id: \.self) { hour in
+                                        Text(String(format: "%02d:00", hour)).tag(hour)
+                                    }
+                                }
+                                .frame(maxWidth: 150)
+
+                                Picker("平滑过渡", selection: Binding(
+                                    get: { eyeCare.transitionMinutes },
+                                    set: { m in state.updateEyeCare { $0.transitionMinutes = m } }
+                                )) {
+                                    ForEach([5, 15, 30, 60], id: \.self) { mins in
+                                        Text("\(mins) 分钟").tag(mins)
+                                    }
+                                }
+                                .frame(maxWidth: 150)
+                            }
+                            .font(.caption)
+                        }
+
+                        DebouncedDisplaySlider(
+                            externalValue: eyeCare.targetKelvin,
+                            range: 2700...5500,
+                            step: 100,
+                            title: "护眼色温",
+                            titleWidth: 72,
+                            formatText: { "\(Int($0.rounded())) K" },
+                            onCommit: { v in state.updateEyeCare { $0.targetKelvin = v } }
+                        )
+                    }
+                }
+
+                Divider()
+
+                // 2. 摄像头环境光感知与模拟原彩
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("摄像头环境光感知与原彩调节（默认关闭 · 低频单帧快拍）", isOn: Binding(
+                        get: { ambient.enabled },
+                        set: { enabled in Task { await state.setAmbientCameraEnabled(enabled) } }
+                    ))
+                    .font(.subheadline.weight(.medium))
+
+                    if let camMsg = state.ambientCameraMessage {
+                        Text(camMsg)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if ambient.enabled {
+                        HStack(spacing: 12) {
+                            Picker("物理摄像头", selection: Binding(
+                                get: { ambient.preferredCameraUniqueID ?? state.availableCameras.first?.uniqueID ?? "" },
+                                set: { uid in state.updateAmbientCamera { $0.preferredCameraUniqueID = uid.isEmpty ? nil : uid } }
+                            )) {
+                                if state.availableCameras.isEmpty {
+                                    Text("未发现本地物理摄像头").tag("")
+                                } else {
+                                    ForEach(state.availableCameras) { cam in
+                                        Text(cam.localizedName).tag(cam.uniqueID)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: 260)
+
+                            Picker("采样间隔", selection: Binding(
+                                get: { ambient.sampleIntervalSeconds },
+                                set: { sec in state.updateAmbientCamera { $0.sampleIntervalSeconds = sec } }
+                            )) {
+                                ForEach([15, 30, 60, 120], id: \.self) { sec in
+                                    Text("每 \(sec) 秒").tag(sec)
+                                }
+                            }
+                            .frame(maxWidth: 150)
+
+                            DeskBridgeActionButton("立即采样一次", theme: theme, role: .secondary) {
+                                state.triggerAmbientSampleOnce()
+                            }
+                            .controlSize(.small)
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 16) {
+                            Toggle("自动调节显示器亮度", isOn: Binding(
+                                get: { ambient.autoBrightnessEnabled },
+                                set: { v in state.updateAmbientCamera { $0.autoBrightnessEnabled = v } }
+                            ))
+                            Toggle("模拟原彩比例补偿", isOn: Binding(
+                                get: { ambient.trueToneEnabled },
+                                set: { v in state.updateAmbientCamera { $0.trueToneEnabled = v } }
+                            ))
+                        }
+                        .font(.caption)
+
+                        DebouncedDisplaySlider(
+                            externalValue: ambient.trueToneStrength,
+                            range: 0.1...1.0,
+                            step: 0.05,
+                            title: "原彩强度",
+                            titleWidth: 72,
+                            formatText: { "\(Int(($0 * 100).rounded()))%" },
+                            onCommit: { v in state.updateAmbientCamera { $0.trueToneStrength = v } }
+                        )
+
+                        if let reading = state.latestAmbientReading {
+                            Text(String(
+                                format: "最近采样：环境亮度 %.0f%% · 估算环境色温 %.0fK（RGB 比例 %.2f : %.2f : %.2f） · 采样完成已立即释放摄像头",
+                                reading.luma * 100,
+                                reading.estimatedKelvin,
+                                reading.meanR,
+                                reading.meanG,
+                                reading.meanB
+                            ))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text("检测到外接/内置摄像头后，开启可按间隔单帧读取房间亮度与色彩比例自动微调屏幕，拍完即释放不常亮绿灯（已默认屏蔽手机连续互通相机）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider()
+
+                // 3. 按 App 自动调色
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("按指定 App 自动调色（最高优先 · 切离自动还原）")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Menu("从运行中 App 添加") {
+                            ForEach(state.runningApps, id: \.bundleID) { app in
+                                Button("\(app.name)（\(app.bundleID)）") {
+                                    newAppRuleName = app.name
+                                    newAppRuleBundleID = app.bundleID
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("App 名称", text: $newAppRuleName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 140)
+                        TextField("Bundle ID（如 com.apple.FinalCut）", text: $newAppRuleBundleID)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("", selection: $newAppRuleMode) {
+                            ForEach(PerAppColorMode.allCases, id: \.self) { m in
+                                Text(m == .colorAccuratePassthrough ? "精准直通" : "自定义").tag(m)
+                            }
+                        }
+                        .frame(width: 96)
+                        DeskBridgeActionButton("添加规则", theme: theme, role: .secondary) {
+                            let bid = newAppRuleBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !bid.isEmpty else { return }
+                            let appTitle = newAppRuleName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let curPref = state.configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+                            let rule = PerAppColorRule(
+                                bundleID: bid,
+                                appName: appTitle.isEmpty ? bid : appTitle,
+                                enabled: true,
+                                mode: newAppRuleMode,
+                                colorTemperatureKelvin: newAppRuleMode == .colorAccuratePassthrough ? 6500 : curPref.colorTemperatureKelvin,
+                                imageAdjustment: newAppRuleMode == .colorAccuratePassthrough ? ImageAdjustmentPreference() : curPref.imageAdjustment
+                            )
+                            state.addPerAppColorRule(rule)
+                            newAppRuleBundleID = ""
+                            newAppRuleName = ""
+                        }
+                        .controlSize(.small)
+                    }
+
+                    if state.configuration.perAppColorRules.isEmpty {
+                        Text("可先将正在运行的软件加入列表；例如给修图/剪辑软件设「精准直通」自动暂停护眼和原彩，切回浏览器或编辑器立即恢复护眼。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(state.configuration.perAppColorRules) { rule in
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(
+                                    get: { rule.enabled },
+                                    set: { val in state.updatePerAppColorRule(id: rule.id) { $0.enabled = val } }
+                                ))
+                                .labelsHidden()
+                                Text(rule.appName)
+                                    .font(.caption.weight(.medium))
+                                Text(rule.bundleID)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                DeskBridgeStatusBadge(
+                                    text: rule.mode == .colorAccuratePassthrough ? "精准直通" : "\(Int(rule.colorTemperatureKelvin.rounded()))K",
+                                    tint: rule.mode == .colorAccuratePassthrough ? .teal : .blue,
+                                    theme: theme
+                                )
+                                Button {
+                                    state.removePerAppColorRule(id: rule.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                Divider()
+
+                // 4. MiniMax AI 智能调色助手
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("MiniMax AI 智能调色分析", systemImage: "wand.and.stars")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        DeskBridgeStatusBadge(
+                            text: state.miniMaxAPIKeyConfigured ? "Key 已存 Keychain" : "未配置 Key",
+                            tint: state.miniMaxAPIKeyConfigured ? .green : .secondary,
+                            theme: theme
+                        )
+                    }
+
+                    HStack(spacing: 8) {
+                        SecureField("输入自己的 MiniMax API Key（存系统 Keychain）", text: $miniMaxAPIKeyInput)
+                            .textFieldStyle(.roundedBorder)
+                        DeskBridgeActionButton("保存 Key", theme: theme, role: .secondary) {
+                            state.saveMiniMaxAPIKey(miniMaxAPIKeyInput)
+                            miniMaxAPIKeyInput = ""
+                        }
+                        .controlSize(.small)
+                        if state.miniMaxAPIKeyConfigured {
+                            DeskBridgeActionButton("清除", theme: theme, role: .secondary) {
+                                state.clearMiniMaxAPIKey()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("模型名称（如 MiniMax-M4）", text: Binding(
+                            get: { state.configuration.miniMax.modelName },
+                            set: { v in state.updateMiniMaxPreference { $0.modelName = v } }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 180)
+
+                        TextField("场景偏好（如 夜间写代码护眼 / 观影对比度）", text: $miniMaxIntentInput)
+                            .textFieldStyle(.roundedBorder)
+
+                        DeskBridgeActionButton(state.isAnalyzingMiniMax ? "分析中..." : "AI 生成方案", theme: theme, role: .primary) {
+                            Task { await state.analyzeDisplayColorWithMiniMax(for: display, userIntent: miniMaxIntentInput) }
+                        }
+                        .controlSize(.small)
+                        .disabled(state.isAnalyzingMiniMax || !state.miniMaxAPIKeyConfigured)
+                    }
+
+                    if let aiMsg = state.miniMaxMessage {
+                        Text(aiMsg)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if let rec = state.miniMaxRecommendation {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("AI 建议：亮度 \(Int((rec.brightness * 100).rounded()))% · 色温 \(Int(rec.colorTemperatureKelvin.rounded()))K · 对比度 \(String(format: "%+.0f%%", rec.contrast * 100)) · Gamma \(String(format: "%.2f", rec.gamma)) · RGB(\(String(format: "%.2f/%.2f/%.2f", rec.gainRed, rec.gainGreen, rec.gainBlue)))")
+                                .font(.caption.weight(.medium))
+                            Text(rec.rationale)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                DeskBridgeActionButton("应用到当前屏幕", theme: theme, role: .primary) {
+                                    state.applyMiniMaxRecommendation(rec, for: display)
+                                }
+                                .controlSize(.small)
+
+                                TextField("目标 Bundle ID", text: $miniMaxSaveBundleID)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 180)
+                                TextField("App 名", text: $miniMaxSaveAppName)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 110)
+
+                                DeskBridgeActionButton("存为 App 规则", theme: theme, role: .secondary) {
+                                    let bid = miniMaxSaveBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !bid.isEmpty else { return }
+                                    let appTitle = miniMaxSaveAppName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    state.saveMiniMaxRecommendationAsAppRule(rec, bundleID: bid, appName: appTitle.isEmpty ? bid : appTitle)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(10)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    } else {
+                        Text("隐私承诺：仅提交显示器规格、时间与纯数值光线/RGB 比例给 MiniMax 模型分析，绝不上传摄像头图像。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            state.refreshAvailableCameras()
+            state.refreshRunningApps()
+        }
+    }
+
+    @ViewBuilder
+    private func ddcAdvancedSection(
+        display: DisplayInfo,
+        ddcState: DDCAdvancedState,
+        customInputs: [CustomInputSourceItem],
+        theme: ResolvedTheme
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("通过显示线向固件下发原生 VCP 指令（不同品牌显示器支持的码位略有差异）")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                DeskBridgeActionButton("刷新硬件读数", theme: theme, role: .secondary) {
+                    state.loadDDCAdvancedState(for: display)
+                }
+                .controlSize(.mini)
+            }
+
+            DebouncedDisplaySlider(
+                externalValue: ddcState.redGain,
+                range: 0.0...1.0,
+                step: 0.01,
+                title: "红增益 (DDC)",
+                titleWidth: 98,
+                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                onPreview: { state.previewDDCValue(code: DDCController.vcpRedGain, value: $0, for: display) },
+                onCommit: { v in state.commitDDCValue(code: DDCController.vcpRedGain, value: v, for: display) { $0.redGain = v } }
+            )
+            DebouncedDisplaySlider(
+                externalValue: ddcState.greenGain,
+                range: 0.0...1.0,
+                step: 0.01,
+                title: "绿增益 (DDC)",
+                titleWidth: 98,
+                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                onPreview: { state.previewDDCValue(code: DDCController.vcpGreenGain, value: $0, for: display) },
+                onCommit: { v in state.commitDDCValue(code: DDCController.vcpGreenGain, value: v, for: display) { $0.greenGain = v } }
+            )
+            DebouncedDisplaySlider(
+                externalValue: ddcState.blueGain,
+                range: 0.0...1.0,
+                step: 0.01,
+                title: "蓝增益 (DDC)",
+                titleWidth: 98,
+                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                onPreview: { state.previewDDCValue(code: DDCController.vcpBlueGain, value: $0, for: display) },
+                onCommit: { v in state.commitDDCValue(code: DDCController.vcpBlueGain, value: v, for: display) { $0.blueGain = v } }
+            )
+
+            DebouncedDisplaySlider(
+                externalValue: ddcState.redBlackLevel,
+                range: 0.0...1.0,
+                step: 0.01,
+                title: "红黑电平 (DDC)",
+                titleWidth: 98,
+                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                onPreview: { state.previewDDCValue(code: DDCController.vcpRedBlackLevel, value: $0, for: display) },
+                onCommit: { v in state.commitDDCValue(code: DDCController.vcpRedBlackLevel, value: v, for: display) { $0.redBlackLevel = v } }
+            )
+            DebouncedDisplaySlider(
+                externalValue: ddcState.greenBlackLevel,
+                range: 0.0...1.0,
+                step: 0.01,
+                title: "绿黑电平 (DDC)",
+                titleWidth: 98,
+                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                onPreview: { state.previewDDCValue(code: DDCController.vcpGreenBlackLevel, value: $0, for: display) },
+                onCommit: { v in state.commitDDCValue(code: DDCController.vcpGreenBlackLevel, value: v, for: display) { $0.greenBlackLevel = v } }
+            )
+            DebouncedDisplaySlider(
+                externalValue: ddcState.blueBlackLevel,
+                range: 0.0...1.0,
+                step: 0.01,
+                title: "蓝黑电平 (DDC)",
+                titleWidth: 98,
+                formatText: { "\(Int(($0 * 100).rounded()))%" },
+                onPreview: { state.previewDDCValue(code: DDCController.vcpBlueBlackLevel, value: $0, for: display) },
+                onCommit: { v in state.commitDDCValue(code: DDCController.vcpBlueBlackLevel, value: v, for: display) { $0.blueBlackLevel = v } }
+            )
+
+            Divider()
+
+            Text("DDC 输入源切换（VCP 0x60）")
+                .font(.caption.weight(.medium))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
+                ForEach(DDCInputSourcePreset.defaults) { preset in
+                    DeskBridgeActionButton(
+                        preset.name,
+                        theme: theme,
+                        role: ddcState.currentInputSource == preset.value ? .primary : .secondary
+                    ) {
+                        state.selectDDCInputSource(preset.value, for: display)
+                    }
+                    .controlSize(.small)
+                }
+                ForEach(customInputs) { item in
+                    DeskBridgeActionButton(
+                        item.name,
+                        theme: theme,
+                        role: ddcState.currentInputSource == item.vcpValue ? .primary : .secondary
+                    ) {
+                        state.selectDDCInputSource(item.vcpValue, for: display)
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("自定义名称（如 HDMI 2）", text: $customInputName)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 160)
+                TextField("VCP 值（如 0x11 或 17）", text: $customInputVCPHex)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 150)
+                DeskBridgeActionButton("添加输入源", theme: theme, role: .secondary) {
+                    let raw = customInputVCPHex.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let parsed: UInt16? = raw.lowercased().hasPrefix("0x")
+                        ? UInt16(raw.dropFirst(2), radix: 16)
+                        : UInt16(raw)
+                    if let parsed {
+                        state.addCustomInputSource(name: customInputName, vcpValue: parsed, for: display)
+                        customInputName = ""
+                        customInputVCPHex = ""
+                    }
+                }
+                .controlSize(.small)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                DeskBridgeActionButton("开启背光灯", theme: theme, role: .secondary) {
+                    state.setDDCPowerMode(0x01, for: display)
+                }
+                .controlSize(.small)
+                DeskBridgeActionButton("关闭背光灯", theme: theme, role: .secondary) {
+                    state.setDDCPowerMode(0x04, for: display)
+                }
+                .controlSize(.small)
+                DeskBridgeActionButton("关闭显示器", theme: theme, role: .secondary) {
+                    state.setDDCPowerMode(0x05, for: display)
+                }
+                .controlSize(.small)
+                Spacer()
+                DeskBridgeActionButton("显示出厂重置", theme: theme, role: .secondary) {
+                    showDDCFactoryResetAlert = true
+                }
+                .controlSize(.small)
+            }
+        }
     }
 }
 
-/// BetterDisplay 风格全宽胶囊丝滑滑块：支持任意位置点击即拖、1:1 实时跟手反馈与不丢尾包节流
+/// 全宽胶囊丝滑滑块：支持任意位置点击即拖、1:1 实时跟手反馈与不丢尾包节流
 struct SmoothCapsuleSlider: View {
     let externalValue: Double
     let range: ClosedRange<Double>

@@ -26,6 +26,10 @@ final class SkyLightDisplayService: @unchecked Sendable {
             abs(scale - 1.0) < 0.05 && pixelWidth == logicalWidth
         }
 
+        var bitsPerSample: Int {
+            depth == 8 ? 10 : 8
+        }
+
         var descriptor: DisplayModeDescriptor {
             DisplayModeDescriptor(
                 logicalWidth: logicalWidth,
@@ -83,6 +87,9 @@ final class SkyLightDisplayService: @unchecked Sendable {
     private typealias CurrentModeFn = @convention(c) (UInt32, UnsafeMutablePointer<Int32>?) -> Int32
     private typealias ModeDescriptionFn = @convention(c) (UInt32, Int32, UnsafeMutableRawPointer?, Int32) -> Int32
     private typealias ConfigureModeFn = @convention(c) (CGDisplayConfigRef?, UInt32, Int32) -> Int32
+    private typealias SetRotationFn = @convention(c) (CGDirectDisplayID, Int32) -> Int32
+    private typealias GetUnderscanFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>?) -> Int32
+    private typealias SetUnderscanFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
 
     private static let descriptionByteLength = 212
 
@@ -92,6 +99,17 @@ final class SkyLightDisplayService: @unchecked Sendable {
     private let currentModeFn: CurrentModeFn?
     private let modeDescriptionFn: ModeDescriptionFn?
     private let configureModeFn: ConfigureModeFn?
+    private let setRotationFn: SetRotationFn?
+    private let getUnderscanFn: GetUnderscanFn?
+    private let setUnderscanFn: SetUnderscanFn?
+    private let monitorPanelHandle: UnsafeMutableRawPointer?
+
+    struct MPModeMetadata: Sendable {
+        let isVariableRefreshRate: Bool
+        let refreshLabel: String?
+        let isDefault: Bool
+        let isNative: Bool
+    }
 
     private var pendingReconnectFileURL: URL {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -120,6 +138,10 @@ final class SkyLightDisplayService: @unchecked Sendable {
         currentModeFn = resolve(["CGSGetCurrentDisplayMode", "SLSGetCurrentDisplayMode"], as: CurrentModeFn.self)
         modeDescriptionFn = resolve(["CGSGetDisplayModeDescriptionOfLength", "SLSGetDisplayModeDescriptionOfLength"], as: ModeDescriptionFn.self)
         configureModeFn = resolve(["CGSConfigureDisplayMode", "SLSConfigureDisplayMode"], as: ConfigureModeFn.self)
+        setRotationFn = resolve(["SLSSetDisplayRotation"], as: SetRotationFn.self)
+        getUnderscanFn = resolve(["SLSDisplayGetUnderscan"], as: GetUnderscanFn.self)
+        setUnderscanFn = resolve(["SLSDisplaySetUnderscan"], as: SetUnderscanFn.self)
+        monitorPanelHandle = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)
     }
 
     var canListAndConfigureModes: Bool {
@@ -212,6 +234,119 @@ final class SkyLightDisplayService: @unchecked Sendable {
             return false
         }
         return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+    }
+
+    func switchToExactMode(displayID: CGDirectDisplayID, modeNumber: Int32) -> Bool {
+        applyRawMode(displayID: displayID, modeNumber: modeNumber)
+    }
+
+    /// 在保持当前分辨率、HiDPI 状态与刷新率不变的前提下切换 8-bit / 10-bit 色深。
+    func switchColorDepth(displayID: CGDirectDisplayID, bitsPerSample: Int) -> Bool {
+        guard let current = currentMode(for: displayID) else { return false }
+        let targetDepth: UInt32 = (bitsPerSample >= 10) ? 8 : 4
+        if current.depth == targetDepth {
+            return true
+        }
+        let meta = fetchModeMetadata(for: displayID)
+        let currentIsVRR = meta[current.modeNumber]?.isVariableRefreshRate
+
+        let all = usableModes(for: displayID)
+        let matching = all.filter { mode in
+            mode.logicalWidth == current.logicalWidth &&
+            mode.logicalHeight == current.logicalHeight &&
+            mode.isHiDPI == current.isHiDPI &&
+            mode.depth == targetDepth &&
+            abs(mode.refreshRate - current.refreshRate) <= 1.0
+        }
+
+        let sorted = matching.sorted { lhs, rhs in
+            if let currentIsVRR {
+                let lv = meta[lhs.modeNumber]?.isVariableRefreshRate == currentIsVRR
+                let rv = meta[rhs.modeNumber]?.isVariableRefreshRate == currentIsVRR
+                if lv != rv { return lv }
+            }
+            return lhs.modeNumber < rhs.modeNumber
+        }
+        guard let chosen = sorted.first else { return false }
+        return applyRawMode(displayID: displayID, modeNumber: chosen.modeNumber)
+    }
+
+    func currentRotationDegrees(for displayID: CGDirectDisplayID) -> Int {
+        Int(CGDisplayRotation(displayID).rounded())
+    }
+
+    var canSetRotation: Bool {
+        setRotationFn != nil
+    }
+
+    func setRotation(displayID: CGDirectDisplayID, degrees: Int) -> Bool {
+        guard let setRotationFn, [0, 90, 180, 270].contains(degrees) else { return false }
+        return setRotationFn(displayID, Int32(degrees)) == 0
+    }
+
+    func getUnderscan(for displayID: CGDirectDisplayID) -> Double? {
+        guard let getUnderscanFn else { return nil }
+        var value: Float = -1
+        guard getUnderscanFn(displayID, &value) == 0, value >= 0.5, value <= 1.2 else {
+            return nil
+        }
+        return Double(value)
+    }
+
+    func setUnderscan(displayID: CGDirectDisplayID, ratio: Double) -> Bool {
+        guard let setUnderscanFn else { return false }
+        let clamped = Float(min(max(ratio, 0.85), 1.0))
+        return setUnderscanFn(displayID, clamped) == 0
+    }
+
+    /// 读取 MonitorPanel 私有辅助元数据，区分可变刷新率 (VRR, 例如 48-165Hz) 与默认/原生标记。
+    func fetchModeMetadata(for displayID: CGDirectDisplayID) -> [Int32: MPModeMetadata] {
+        guard monitorPanelHandle != nil,
+              let cls = NSClassFromString("MPDisplay") as? NSObject.Type else {
+            return [:]
+        }
+        let initSel = NSSelectorFromString("initWithCGSDisplayID:")
+        guard cls.instancesRespond(to: initSel),
+              let imp = class_getMethodImplementation(cls, initSel) else {
+            return [:]
+        }
+        let alloc = cls.perform(NSSelectorFromString("alloc")).takeUnretainedValue()
+        typealias InitFn = @convention(c) (AnyObject, Selector, CGDirectDisplayID) -> AnyObject?
+        let initFn = unsafeBitCast(imp, to: InitFn.self)
+        guard let disp = initFn(alloc, initSel, displayID) else { return [:] }
+
+        let defaultNum = (disp.responds(to: NSSelectorFromString("defaultMode"))
+            ? ((disp.value(forKey: "defaultMode") as? NSObject)?.value(forKey: "modeNumber") as? Int)
+            : nil).map { Int32($0) }
+        let nativeNum = (disp.responds(to: NSSelectorFromString("nativeMode"))
+            ? ((disp.value(forKey: "nativeMode") as? NSObject)?.value(forKey: "modeNumber") as? Int)
+            : nil).map { Int32($0) }
+
+        guard disp.responds(to: NSSelectorFromString("allModes")),
+              let modes = disp.perform(NSSelectorFromString("allModes"))?.takeUnretainedValue() as? [NSObject] else {
+            return [:]
+        }
+
+        var dict: [Int32: MPModeMetadata] = [:]
+        dict.reserveCapacity(modes.count)
+        for m in modes {
+            guard let numInt = m.value(forKey: "modeNumber") as? Int else { continue }
+            let num = Int32(numInt)
+            let rawRefreshStr = m.value(forKey: "refreshString") as? String
+            let isVariable = rawRefreshStr?.localizedCaseInsensitiveContains("Variable") ?? false
+            let cleanedRefresh = rawRefreshStr?
+                .replacingOccurrences(of: "Hertz", with: "Hz")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isDefault = (defaultNum == num)
+            let isNative = (nativeNum == num)
+            dict[num] = MPModeMetadata(
+                isVariableRefreshRate: isVariable,
+                refreshLabel: cleanedRefresh,
+                isDefault: isDefault,
+                isNative: isNative
+            )
+        }
+        return dict
     }
 
     /// 在 `softReconnect` 后轮询等待 WindowServer 装载完成指定逻辑分辨率的 HiDPI 模式（最长 2.5 秒）

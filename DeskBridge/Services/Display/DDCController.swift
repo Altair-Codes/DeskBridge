@@ -65,6 +65,16 @@ final class DDCController {
 
     static let vcpBrightness: UInt8 = 0x10
     static let vcpContrast: UInt8 = 0x12
+    static let vcpRedGain: UInt8 = 0x16
+    static let vcpGreenGain: UInt8 = 0x18
+    static let vcpBlueGain: UInt8 = 0x1A
+    static let vcpRedBlackLevel: UInt8 = 0x6C
+    static let vcpGreenBlackLevel: UInt8 = 0x6E
+    static let vcpBlueBlackLevel: UInt8 = 0x70
+    static let vcpInputSource: UInt8 = 0x60
+    static let vcpPowerMode: UInt8 = 0xD6
+    static let vcpFactoryReset: UInt8 = 0x04
+    static let vcpColorReset: UInt8 = 0x08
 
     private static let ddcChipAddress: UInt32 = 0x37
     private static let ddcDataAddress: UInt32 = 0x51
@@ -129,6 +139,42 @@ final class DDCController {
             let result = self.readVCPSync(displayID: displayID, code: code)
             DispatchQueue.main.async {
                 completion(result)
+            }
+        }
+    }
+
+    func readMultiVCP(
+        displayID: CGDirectDisplayID,
+        codes: [UInt8],
+        completion: @escaping @Sendable ([UInt8: (current: UInt16, max: UInt16)]) -> Void
+    ) {
+        ioQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion([:]) }
+                return
+            }
+            var values: [UInt8: (current: UInt16, max: UInt16)] = [:]
+            for code in codes {
+                if let res = self.readVCPSync(displayID: displayID, code: code) {
+                    values[code] = res
+                }
+                usleep(12_000)
+            }
+            DispatchQueue.main.async {
+                completion(values)
+            }
+        }
+    }
+
+    func writeVCPImmediate(displayID: CGDirectDisplayID, code: UInt8, value: UInt16, completion: (@Sendable (Bool) -> Void)? = nil) {
+        ioQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            let ok = self.writeVCPSync(displayID: displayID, code: code, value: value)
+            DispatchQueue.main.async {
+                completion?(ok)
             }
         }
     }

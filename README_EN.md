@@ -31,10 +31,15 @@
 
 ## Features
 
-### 1. Display Control & Universal HiDPI
-- **Brightness**: Native `DisplayServices` for built-in displays; Apple Silicon `IOAVService` / Intel I2C **DDC/CI hardware backlight** (VCP `0x10`) for external monitors with automatic flicker-free software gamma fallback, plus hybrid **Combined Brightness** (`0%–20%` smooth software dimming + `20%–100%` hardware backlight).
-- **Refresh Rate Switching**: One-click switching across all supported refresh rates at the active resolution.
-- **Color & ICC Profiles**: On-demand ColorSync ICC profile picker, DDC hardware contrast (VCP `0x12`), optional software color temperature (2700K–9000K) & gamma tuning, plus one-click reset.
+### 1. Display Control, Universal HiDPI & Smart Eye-Care
+- **Brightness & Full DDC/CI Hardware Control**: Native `DisplayServices` for built-in displays; Apple Silicon `IOAVService` / Intel I2C **DDC/CI hardware backlight** (VCP `0x10`) with hybrid **Combined Brightness** (`0%–20%` smooth software dimming + `20%–100%` hardware backlight), plus full DDC **contrast, R/G/B gains, R/G/B black levels, power/backlight toggles, factory reset, and input source switching** (DP 1/2, HDMI 1/2/3, USB-C/TB 1–4, custom VCP codes).
+- **Display Modes, VRR, Color Depth, Rotation & Underscan**: Browse the complete display mode list with favorites (`D`/`N`/`C`, aspect ratio, Hz, and bit-depth badges), switch fixed or **Variable Refresh Rate (VRR)** modes, toggle **8-bit / 10-bit color depth**, **rotate (`0°/90°/180°/270°`)** with a 15s auto-revert safety panel, and tune **underscan (`85%–100%`)**.
+- **Precision Image Adjustments & ICC Profiles**: On-demand ColorSync ICC picker, software contrast, overall gain/gamma, color temperature (2700K–9000K), and **per-channel R/G/B gamma & gain** controls with one-click reset.
+- **Scheduled Eye-Care, Ambient Camera True Tone, Per-App Color Rules & Optional MiniMax AI Advisor**:
+  - Manual or scheduled Eye-Care (cross-midnight schedules with smooth transitions);
+  - **Opt-in Camera Ambient Adaptation (disabled by default)**: Uses a detected local/USB physical camera (ignoring phone Continuity Cameras by default) for low-frequency single-frame sampling (15–120s), immediately shutting off the camera session to smoothly adapt brightness and True Tone color ratios;
+  - **Per-App Color Profiles (highest priority)**: Zero-permission frontmost app tracking with *Color-Accurate Passthrough* (temporarily pausing Eye-Care & True Tone) or custom color temperature / RGB / ICC rules that restore automatically on app switch;
+  - **Optional MiniMax AI Color Advisor**: Keychain-secured user API key (`MiniMax-M4` or custom model) analyzing purely numeric ambient light ratios and display specs with zero image uploads.
 - **Universal Single-Pipeline Native HiDPI (1K / 2K / 2.5K / 3K / Ultrawide / 4K+)**:
   - Reads genuine physical panel pixels via `CoreDisplay`, hardware EDID, and `IOMobileFramebuffer` / `AppleCLCD2`, filtering out injected 2× Override backings so 1K/2K monitors are never misidentified as 4K/5K panels;
   - Injects streamlined paired macOS Display Override profiles (16-byte HiDPI + 8-byte same-size backing companion, capped at ≤ 4 default tiers with a `≤ 3072px` base-chip safe width on ultrawide monitors) to unlock **native-resolution `2×` HiDPI** (`1920×1080 @ 2×`, `2560×1440 @ 2×`, `3000×2000 @ 2×`, etc.) without changing desktop or cursor size;
@@ -44,7 +49,7 @@
 
 ### 2. Per-Device Single-Key & Custom Shortcut Mapping
 - Matches external keyboards strictly by `VendorID` / `ProductID` / `LocationID` so the built-in MacBook keyboard is never altered.
-- **Remembered Auto-Restore**: Persists single-key mapping enablement and custom rules, automatically reconciling and re-applying them across app restarts and external keyboard reconnects with journaled transaction rollback on pause, quit, or unexpected termination.
+- **Reliable Reboot/Wake Auto-Start & Port Drift Healing**: Persists single-key mapping enablement and an explicit launch auto-start toggle, automatically tracking the same physical keyboard across USB/receiver `LocationID` shifts after reboots or wakes with bounded startup retries.
 - Custom single-key `hidutil` rules (defaulting to `Alt → Command ⌘`, `Win → Option ⌥`, plus presets like `Caps Lock → Esc / Control`) and optional custom shortcut remapping (on-demand `CGEventTap` with live key recorder, built-in preset packs, global vs. external-keyboard-only scope, and per-app exclusions).
 
 ### 3. Lightweight Mouse Scroll Control
@@ -64,10 +69,10 @@
 
 ```mermaid
 flowchart TB
-    UI["UI & Entry Layer<br/>Menu Bar & Dock Toggles · Liquid Glass / Classic Hub · 15s Floating HiDPI Confirm Panel"]
-    Core["DeskBridgeCore (Zero-Dependency Swift 6 Engine)<br/>HiDPICalculator · DisplayModeSelector · ModeSwitchVerification<br/>MappingTransaction · KeyboardShortcutEngine · MouseScrollEngine · CombinedBrightnessMath"]
-    Services["Native System Services (On-Demand Permissions · Zero Background Daemons)<br/>DisplayManager + SkyLightDisplayService · KeyboardDeviceManager + KeyboardShortcutController<br/>MouseScrollController · AppUpdater (SHA-256 Hot-Update)"]
-    OS["macOS 15–27 Hardware & System Layer (Universal 2: arm64 + x86_64)<br/>CoreDisplay / IOMobileFramebuffer / AppleCLCD2 / SkyLight / DDC-CI<br/>IOKit HID hidutil / On-Demand CGEventTap"]
+    UI["UI & Entry Layer<br/>Menu Bar & Dock Toggles · Liquid Glass / Classic Hub · 15s HiDPI/Rotation Confirm Panel"]
+    Core["DeskBridgeCore (Zero-Dependency Swift 6 Engine)<br/>HiDPICalculator · DisplayModeSelector · ModeSwitchVerification · ColorPipelineEngine<br/>MappingTransaction (Drift Healing) · KeyboardShortcutEngine · MouseScrollEngine · CombinedBrightnessMath"]
+    Services["Native System Services (On-Demand Permissions · Zero Background Daemons)<br/>DisplayManager + SkyLightDisplayService + AmbientLightCameraService + AppColorProfileController<br/>KeyboardDeviceManager + KeyboardShortcutController · MouseScrollController · Keychain + MiniMax · AppUpdater"]
+    OS["macOS 15–27 Hardware & System Layer (Universal 2: arm64 + x86_64)<br/>CoreDisplay / IOMobileFramebuffer / AppleCLCD2 / SkyLight / MonitorPanel / DDC-CI<br/>IOKit HID hidutil / On-Demand CGEventTap / AVFoundation Single-Frame / Security Keychain"]
 
     UI --> Core
     UI --> Services

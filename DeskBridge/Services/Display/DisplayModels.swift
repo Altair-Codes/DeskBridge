@@ -29,9 +29,90 @@ struct ColorProfileOption: Identifiable, Equatable, Hashable, Sendable {
 }
 
 struct DisplayRefreshOption: Identifiable, Equatable, Hashable, Sendable {
-    var id: String { String(format: "%.2f", refreshRate) }
+    var id: String {
+        if let modeNumber {
+            return "\(modeNumber)"
+        }
+        return "\(String(format: "%.2f", refreshRate))-\(isVariable ? 1 : 0)"
+    }
     let refreshRate: Double
     let label: String
+    let modeNumber: Int32?
+    let isVariable: Bool
+
+    init(refreshRate: Double, label: String, modeNumber: Int32? = nil, isVariable: Bool = false) {
+        self.refreshRate = refreshRate
+        self.label = label
+        self.modeNumber = modeNumber
+        self.isVariable = isVariable
+    }
+}
+
+struct DisplayModeItem: Identifiable, Equatable, Hashable, Sendable {
+    var id: String {
+        "\(logicalWidth)x\(logicalHeight)-\(isHiDPI ? 1 : 0)-\(Int(refreshRate.rounded()))-\(isVariable ? 1 : 0)-\(bitsPerSample)"
+    }
+    var favoriteKey: String {
+        "\(logicalWidth)x\(logicalHeight)-\(isHiDPI ? 1 : 0)"
+    }
+    let modeNumber: Int32?
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let refreshRate: Double
+    let bitsPerSample: Int
+    let isHiDPI: Bool
+    let isVariable: Bool
+    let isDefault: Bool
+    let isNative: Bool
+    let isCurrent: Bool
+    let refreshTag: String
+
+    var aspectLabel: String {
+        func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+        guard logicalWidth > 0, logicalHeight > 0 else { return "" }
+        let g = gcd(logicalWidth, logicalHeight)
+        let aw = logicalWidth / g
+        let ah = logicalHeight / g
+        if aw == 8 && ah == 5 { return "16:10" }
+        return "\(aw):\(ah)"
+    }
+}
+
+struct DisplayColorDepthOption: Identifiable, Equatable, Hashable, Sendable {
+    var id: Int { bitsPerSample }
+    let bitsPerSample: Int
+    var label: String { "每样本 \(bitsPerSample) bits" }
+}
+
+struct DDCInputSourcePreset: Identifiable, Equatable, Hashable, Sendable {
+    var id: UInt16 { value }
+    let name: String
+    let value: UInt16
+
+    static let defaults: [DDCInputSourcePreset] = [
+        DDCInputSourcePreset(name: "DisplayPort 1", value: 0x0F),
+        DDCInputSourcePreset(name: "DisplayPort 2", value: 0x10),
+        DDCInputSourcePreset(name: "HDMI 1", value: 0x11),
+        DDCInputSourcePreset(name: "HDMI 2", value: 0x12),
+        DDCInputSourcePreset(name: "HDMI 3", value: 0x13),
+        DDCInputSourcePreset(name: "USB-C / TB 1", value: 0x1B),
+        DDCInputSourcePreset(name: "USB-C / TB 2", value: 0x19),
+        DDCInputSourcePreset(name: "USB-C / TB 3", value: 0x1A),
+        DDCInputSourcePreset(name: "USB-C / TB 4", value: 0x1C)
+    ]
+}
+
+struct DDCAdvancedState: Equatable, Sendable {
+    var isLoaded: Bool = false
+    var redGain: Double = 0.5
+    var greenGain: Double = 0.5
+    var blueGain: Double = 0.5
+    var redBlackLevel: Double = 0.5
+    var greenBlackLevel: Double = 0.5
+    var blueBlackLevel: Double = 0.5
+    var currentInputSource: UInt16?
 }
 
 struct DisplayInfo: Identifiable, Equatable {
@@ -51,6 +132,7 @@ struct DisplayInfo: Identifiable, Equatable {
     let backingPixelWidth: Int
     let backingPixelHeight: Int
     let refreshRate: Double
+    let currentIsVariableRefresh: Bool
     let physicalSizeMM: CGSize
     let isCurrentlyHiDPI: Bool
     let canSoftReconnect: Bool
@@ -59,6 +141,12 @@ struct DisplayInfo: Identifiable, Equatable {
     var supportsDDCContrast: Bool
     var ddcContrast: Double
     let refreshOptions: [DisplayRefreshOption]
+    let modeItems: [DisplayModeItem]
+    let colorDepthOptions: [DisplayColorDepthOption]
+    let currentBitsPerSample: Int
+    let rotationDegrees: Int
+    let canRotate: Bool
+    let underscanRatio: Double?
     let hiDPIEvaluation: HiDPIEvaluation
     let overrideStatus: DisplayOverrideStatus
     var colorAdjustEnabled: Bool

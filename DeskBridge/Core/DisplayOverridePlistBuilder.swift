@@ -43,7 +43,7 @@ public struct DisplayOverrideInspection: Equatable, Sendable {
 
 public enum DisplayOverridePlistBuilder {
     public static let legacyManagedKey = "DeskBridgeManaged"
-    /// 与 BetterDisplay 实机样本一致的 16 字节 HiDPI 标记字与标志位
+    /// 标准 16 字节 HiDPI 模式条目固定标记字与标志位
     public static let hiDPIMarker: UInt32 = 0x0000_0009
     public static let hiDPIFlag: UInt32 = 0x0020_0000
 

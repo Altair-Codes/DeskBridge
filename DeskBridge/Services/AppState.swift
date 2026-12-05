@@ -67,6 +67,19 @@ final class AppState {
     var availableRelease: ReleaseInfo?
     var stagedUpdateAppURL: URL?
 
+    // 护眼 / 摄像头原彩 / 按 App 调色 / 专业 DDC / MiniMax 状态
+    var latestAmbientReading: AmbientLightReading?
+    var availableCameras: [CameraDeviceInfo] = []
+    var ambientCameraMessage: String?
+    var activeFrontmostBundleID: String?
+    var activeFrontmostAppName: String?
+    var activeColorSourceByDisplay: [CGDirectDisplayID: EffectiveColorSource] = [:]
+    var ddcAdvancedByDisplay: [CGDirectDisplayID: DDCAdvancedState] = [:]
+    var miniMaxAPIKeyConfigured = KeychainStore.hasAPIKey()
+    var isAnalyzingMiniMax = false
+    var miniMaxRecommendation: AIColorRecommendation?
+    var miniMaxMessage: String?
+
     private var isSettingsWindowOpen = false
     private var isMenuPopoverOpen = false
 
@@ -82,6 +95,10 @@ final class AppState {
     @ObservationIgnored private let shortcutController = KeyboardShortcutController()
     @ObservationIgnored private let updater = AppUpdater()
     @ObservationIgnored private let hiDPIConfirmationPanel = HiDPIConfirmationPanelController()
+    @ObservationIgnored private let ambientCameraService = AmbientLightCameraService()
+    @ObservationIgnored private var appColorController: AppColorProfileController?
+    @ObservationIgnored private var eyeCareTimer: Timer?
+    @ObservationIgnored private var keyboardAutoApplyTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSaveWorkItem: DispatchWorkItem?
     @ObservationIgnored private var loadingColorProfileDisplayIDs = Set<CGDirectDisplayID>()
     @ObservationIgnored private var autoApplyBlockedDevice: DeviceIdentity?
@@ -121,6 +138,13 @@ final class AppState {
             }
         }
 
+        appColorController = AppColorProfileController { [weak self] bundleID, appName in
+            guard let self else { return }
+            self.activeFrontmostBundleID = bundleID
+            self.activeFrontmostAppName = appName
+            self.recomputeAllDisplayColors()
+        }
+
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -131,21 +155,23 @@ final class AppState {
                 self.autoApplyBlockedDevice = nil
                 self.refreshAll()
                 if self.configuration.singleKeyMappingEnabled {
-                    try? await Task.sleep(for: .milliseconds(500))
-                    self.refreshDevices()
-                    self.reconcileRememberedSingleKeyMappingIfNeeded()
+                    self.scheduleRememberedKeyboardAutoApply()
                 }
             }
         }
 
         refreshAll()
         if configuration.singleKeyMappingEnabled {
-            reconcileRememberedSingleKeyMappingIfNeeded()
+            scheduleRememberedKeyboardAutoApply()
         } else {
             recoverOnStart()
         }
         syncMouseController()
         syncShortcutController()
+        syncEyeCareTimer()
+        syncAppColorController()
+        syncAmbientCameraService()
+        recomputeAllDisplayColors()
         sampleMemoryFootprint()
 
         if configuration.update.autoCheckOnLaunch {
@@ -325,6 +351,12 @@ final class AppState {
 
     func prepareForTermination() -> Bool {
         hiDPIConfirmationPanel.dismissWithoutAction()
+        keyboardAutoApplyTask?.cancel()
+        keyboardAutoApplyTask = nil
+        eyeCareTimer?.invalidate()
+        eyeCareTimer = nil
+        ambientCameraService.stop()
+        appColorController?.shutdown()
         flushPendingSave()
         if hasRecovery {
             if isRecoveryDeviceOnline {
@@ -377,8 +409,11 @@ final class AppState {
                 ? "键盘已断开；重新连接后将自动恢复单键映射。"
                 : "键盘已断开；恢复记录已保留，请重新连接后暂停映射。"
         }
-        if configuration.singleKeyMappingEnabled && !mappingActive && selectedDevice != nil {
-            reconcileRememberedSingleKeyMappingIfNeeded()
+        if configuration.singleKeyMappingEnabled && !mappingActive {
+            healSelectedDeviceLocationIfNeeded()
+            if selectedDevice != nil {
+                reconcileRememberedSingleKeyMappingIfNeeded()
+            }
         }
         syncShortcutController()
     }
@@ -397,9 +432,11 @@ final class AppState {
             displays = collected
         }
         if let selectedDisplayID, collected.contains(where: { $0.id == selectedDisplayID }) {
+            recomputeAllDisplayColors()
             return
         }
         selectedDisplayID = collected.first?.id
+        recomputeAllDisplayColors()
     }
 
     // MARK: - 键盘控制
@@ -538,6 +575,8 @@ final class AppState {
     }
 
     func disableRememberedSingleKeyMapping() {
+        keyboardAutoApplyTask?.cancel()
+        keyboardAutoApplyTask = nil
         configuration.singleKeyMappingEnabled = false
         configuration.preferredMode = .unchanged
         autoApplyBlockedDevice = nil
@@ -549,7 +588,60 @@ final class AppState {
         saveConfiguration()
     }
 
+    /// 显式切换「启动 / 开机时自动启用单键映射」，供键盘设置页开关绑定。
+    func setRememberedSingleKeyAutoStart(_ enabled: Bool) {
+        if enabled {
+            configuration.singleKeyMappingEnabled = true
+            autoApplyBlockedDevice = nil
+            saveConfiguration()
+            scheduleRememberedKeyboardAutoApply()
+        } else if mappingActive {
+            restoreKeyboardMapping()
+        } else {
+            disableRememberedSingleKeyMapping()
+        }
+    }
+
+    private func healSelectedDeviceLocationIfNeeded() {
+        guard let target = configuration.selectedDevice else { return }
+        if devices.contains(where: { $0.matchingIdentity == target }) {
+            return
+        }
+        let matchingExternal = devices.filter {
+            $0.matchingIdentity?.matchesVendorProduct(target) == true
+        }
+        let uniqueIdentities = Set(matchingExternal.compactMap(\.matchingIdentity))
+        if uniqueIdentities.count == 1, let healed = uniqueIdentities.first {
+            configuration.selectedDevice = healed
+            saveConfiguration()
+        }
+    }
+
+    private func scheduleRememberedKeyboardAutoApply() {
+        keyboardAutoApplyTask?.cancel()
+        guard configuration.singleKeyMappingEnabled else { return }
+
+        healSelectedDeviceLocationIfNeeded()
+        reconcileRememberedSingleKeyMappingIfNeeded()
+
+        keyboardAutoApplyTask = Task { @MainActor [weak self] in
+            for delayMs in [350, 1200, 2800] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self else { return }
+                if self.mappingActive || !self.configuration.singleKeyMappingEnabled {
+                    return
+                }
+                self.refreshDevices()
+                self.healSelectedDeviceLocationIfNeeded()
+                if self.selectedDevice != nil {
+                    self.reconcileRememberedSingleKeyMappingIfNeeded()
+                }
+            }
+        }
+    }
+
     private func reconcileRememberedSingleKeyMappingIfNeeded() {
+        healSelectedDeviceLocationIfNeeded()
         guard configuration.singleKeyMappingEnabled,
               !mappingBusy,
               let identity = selectedDevice?.matchingIdentity,
@@ -558,11 +650,12 @@ final class AppState {
               case .valid(let mappings) = activeSingleKeyValidation else {
             return
         }
+        let onlineIdentities = Set(devices.compactMap(\.matchingIdentity))
         mappingBusy = true
         let tx = transaction
         Task.detached(priority: .utility) { [weak self] in
             let result: Result<MappingReconcileOutcome, Error> = Result {
-                try tx.reconcile(device: identity, mappings: mappings)
+                try tx.reconcile(device: identity, mappings: mappings, onlineIdentities: onlineIdentities)
             }
             await MainActor.run {
                 guard let self else { return }
@@ -574,8 +667,11 @@ final class AppState {
                     self.autoApplyBlockedDevice = nil
                     self.mappingMessage = nil
                 case .failure(let error):
-                    self.autoApplyBlockedDevice = identity
-                    self.mappingMessage = "自动应用单键映射失败：\(error.localizedDescription)"
+                    if let txError = error as? MappingTransactionError,
+                       txError == .changedExternally || txError == .duplicateSource || txError == .conflictingSource {
+                        self.autoApplyBlockedDevice = identity
+                    }
+                    self.mappingMessage = "自动应用单键映射暂未完成：\(error.localizedDescription)"
                 }
                 self.refreshRecoveryState()
             }
@@ -886,6 +982,10 @@ final class AppState {
         guard let displayManager else { return }
         let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
         _ = displayManager.setBrightness(value, for: display, preference: currentPref, commit: false)
+        if display.brightnessMode == .combined || display.brightnessMode == .software {
+            let output = resolveColorOutput(for: display, brightnessOverride: value)
+            displayManager.applyResolvedColorOutput(output, for: display)
+        }
     }
 
     func setBrightness(_ value: Double, for display: DisplayInfo) {
@@ -900,6 +1000,7 @@ final class AppState {
             configuration.displayPreferences[display.storageKey] = updatedPref
             scheduleSaveConfiguration()
         }
+        recomputeAllDisplayColors()
     }
 
     func setCombinedBrightnessEnabled(_ enabled: Bool, for display: DisplayInfo) {
@@ -924,6 +1025,19 @@ final class AppState {
         }
     }
 
+    func setRefreshOption(_ option: DisplayRefreshOption, for display: DisplayInfo) {
+        guard !isApplyingDisplayAction else { return }
+        isApplyingDisplayAction = true
+        defer { isApplyingDisplayAction = false }
+
+        displayMessage = nil
+        guard let displayManager else { return }
+        if !displayManager.setRefreshOption(option, for: display) {
+            displayMessage = "切换刷新率未成功，显示器可能不支持该组合。"
+        }
+        refreshDisplays(probeDDC: false)
+    }
+
     func setRefreshRate(_ rate: Double, for display: DisplayInfo) {
         guard !isApplyingDisplayAction else { return }
         isApplyingDisplayAction = true
@@ -933,6 +1047,85 @@ final class AppState {
         guard let displayManager else { return }
         if !displayManager.setRefreshRate(rate, for: display) {
             displayMessage = "切换刷新率未成功，显示器可能不支持该组合。"
+        }
+        refreshDisplays(probeDDC: false)
+    }
+
+    func applyDisplayModeItem(_ item: DisplayModeItem, for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        let outcome = await displayManager.applyDisplayModeItem(item, for: display)
+        refreshDisplays(probeDDC: false)
+        displayMessage = outcome.message
+        presentHiDPIConfirmationIfNeeded(outcome: outcome, storageKey: display.storageKey, displayManager: displayManager)
+    }
+
+    func toggleFavoriteMode(_ item: DisplayModeItem, for display: DisplayInfo) {
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        let key = item.favoriteKey
+        if pref.favoriteModeKeys.contains(key) {
+            pref.favoriteModeKeys.removeAll { $0 == key }
+        } else {
+            pref.favoriteModeKeys.append(key)
+        }
+        configuration.displayPreferences[display.storageKey] = pref
+        saveConfiguration()
+    }
+
+    func setColorDepth(bitsPerSample: Int, for display: DisplayInfo) {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        if !displayManager.setColorDepth(bitsPerSample: bitsPerSample, for: display.id) {
+            displayMessage = "切换 \(bitsPerSample)-bit 色深未成功，当前分辨率或接口带宽可能不支持。"
+        }
+        refreshDisplays(probeDDC: false)
+    }
+
+    func setRotation(degrees: Int, for display: DisplayInfo) {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        let previousDegrees = display.rotationDegrees
+        guard previousDegrees != degrees else { return }
+
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        guard displayManager.setRotation(degrees: degrees, for: display.id) else {
+            displayMessage = "旋转屏幕至 \(degrees)° 失败，系统驱动未开放该角度。"
+            return
+        }
+        refreshDisplays(probeDDC: false)
+        if degrees != 0 {
+            hiDPIConfirmationPanel.present(
+                displayID: display.id,
+                displayName: display.name,
+                appliedDescriptor: nil,
+                customTitle: "确认 \(display.name) 屏幕方向（\(degrees)°）",
+                customSummary: "当前方向已切换为 \(degrees)°",
+                customDetail: "如果画面倒置难以操作，请按 Esc 键或点击「立即还原」，倒计时结束后将自动恢复为 \(previousDegrees)°。"
+            ) { [weak self] in
+                guard let self else { return }
+                _ = displayManager.setRotation(degrees: previousDegrees, for: display.id)
+                self.refreshDisplays(probeDDC: false)
+                self.displayMessage = "已恢复屏幕方向为 \(previousDegrees)°。"
+            }
+        }
+    }
+
+    func previewUnderscan(_ ratio: Double, for display: DisplayInfo) {
+        _ = displayManager?.setUnderscan(ratio, for: display.id)
+    }
+
+    func setUnderscan(_ ratio: Double, for display: DisplayInfo) {
+        guard let displayManager else { return }
+        if !displayManager.setUnderscan(ratio, for: display.id) {
+            displayMessage = "设置欠扫描比例失败，当前显示输出可能不支持。"
         }
         refreshDisplays(probeDDC: false)
     }
@@ -1162,7 +1355,7 @@ final class AppState {
         loadColorProfilesIfNeeded(for: display.id, force: true)
     }
 
-    /// 拖动色温/Gamma 滑块期间仅写入色彩查找表，不刷新观察状态也不写入磁盘
+    /// 拖动色温/Gamma/精细图像滑块期间仅写入色彩查找表，不刷新观察状态也不写入磁盘
     func previewColorAdjustment(
         for display: DisplayInfo,
         kelvin: Double? = nil,
@@ -1171,7 +1364,8 @@ final class AppState {
         var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
         if let kelvin { pref.colorTemperatureKelvin = kelvin }
         if let gamma { pref.gammaAdjust = gamma }
-        displayManager?.applyColorAdjustment(for: display, preference: pref)
+        let output = resolveColorOutput(for: display, preferenceOverride: pref)
+        displayManager?.applyResolvedColorOutput(output, for: display)
     }
 
     func updateColorAdjustment(
@@ -1191,8 +1385,23 @@ final class AppState {
             displays[idx].colorAdjustEnabled = pref.colorAdjustEnabled
             displays[idx].colorTemperatureKelvin = pref.colorTemperatureKelvin
             displays[idx].gammaAdjust = pref.gammaAdjust
-            displayManager?.applyColorAdjustment(for: displays[idx], preference: pref)
         }
+        recomputeAllDisplayColors()
+    }
+
+    func previewImageAdjustment(for display: DisplayInfo, _ mutate: (inout ImageAdjustmentPreference) -> Void) {
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        mutate(&pref.imageAdjustment)
+        let output = resolveColorOutput(for: display, preferenceOverride: pref)
+        displayManager?.applyResolvedColorOutput(output, for: display)
+    }
+
+    func updateImageAdjustment(for display: DisplayInfo, _ mutate: (inout ImageAdjustmentPreference) -> Void) {
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        mutate(&pref.imageAdjustment)
+        configuration.displayPreferences[display.storageKey] = pref
+        scheduleSaveConfiguration()
+        recomputeAllDisplayColors()
     }
 
     func resetColor(for display: DisplayInfo) {
@@ -1201,6 +1410,7 @@ final class AppState {
         pref.colorAdjustEnabled = false
         pref.colorTemperatureKelvin = ColorTemperatureMath.neutralKelvin
         pref.gammaAdjust = 1.0
+        pref.imageAdjustment = ImageAdjustmentPreference()
         configuration.displayPreferences[display.storageKey] = pref
         saveConfiguration()
 
@@ -1210,7 +1420,368 @@ final class AppState {
             displays[idx].gammaAdjust = 1.0
             displayManager?.resetColor(for: displays[idx])
         }
+        recomputeAllDisplayColors()
         loadColorProfilesIfNeeded(for: display.id, force: true)
+    }
+
+    // MARK: - 定时护眼 · 摄像头原彩 · 按 App 调色 · 高级 DDC · MiniMax AI
+
+    func updateEyeCare(_ mutate: (inout EyeCareSchedulePreference) -> Void) {
+        mutate(&configuration.eyeCare)
+        saveConfiguration()
+        syncEyeCareTimer()
+        recomputeAllDisplayColors()
+    }
+
+    func refreshAvailableCameras() {
+        availableCameras = AmbientLightCameraService.availableCameras(includeContinuity: false)
+    }
+
+    func setAmbientCameraEnabled(_ enabled: Bool) async {
+        ambientCameraMessage = nil
+        if enabled {
+            let granted = await AmbientLightCameraService.requestAccess()
+            refreshAvailableCameras()
+            guard granted else {
+                configuration.ambientCamera.enabled = false
+                saveConfiguration()
+                ambientCameraMessage = AmbientCameraError.permissionDenied.localizedDescription
+                syncAmbientCameraService()
+                return
+            }
+            if availableCameras.isEmpty {
+                configuration.ambientCamera.enabled = false
+                saveConfiguration()
+                ambientCameraMessage = AmbientCameraError.noPhysicalCamera.localizedDescription
+                syncAmbientCameraService()
+                return
+            }
+        }
+        configuration.ambientCamera.enabled = enabled
+        saveConfiguration()
+        syncAmbientCameraService()
+        recomputeAllDisplayColors()
+    }
+
+    func updateAmbientCamera(_ mutate: (inout AmbientCameraPreference) -> Void) {
+        mutate(&configuration.ambientCamera)
+        saveConfiguration()
+        syncAmbientCameraService()
+        recomputeAllDisplayColors()
+    }
+
+    func triggerAmbientSampleOnce() {
+        ambientCameraMessage = nil
+        ambientCameraService.sampleOnce(preferredCameraUniqueID: configuration.ambientCamera.preferredCameraUniqueID) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.handleAmbientSampleResult(result, forceApply: true)
+            }
+        }
+    }
+
+    func addPerAppColorRule(_ rule: PerAppColorRule) {
+        configuration.perAppColorRules.removeAll {
+            $0.bundleID.caseInsensitiveCompare(rule.bundleID) == .orderedSame
+        }
+        configuration.perAppColorRules.append(rule)
+        saveConfiguration()
+        syncAppColorController()
+        recomputeAllDisplayColors()
+    }
+
+    func updatePerAppColorRule(id: UUID, _ mutate: (inout PerAppColorRule) -> Void) {
+        guard let idx = configuration.perAppColorRules.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&configuration.perAppColorRules[idx])
+        saveConfiguration()
+        syncAppColorController()
+        recomputeAllDisplayColors()
+    }
+
+    func removePerAppColorRule(id: UUID) {
+        configuration.perAppColorRules.removeAll { $0.id == id }
+        saveConfiguration()
+        syncAppColorController()
+        recomputeAllDisplayColors()
+    }
+
+    func loadDDCAdvancedState(for display: DisplayInfo) {
+        guard !display.isBuiltIn, let displayManager else { return }
+        displayManager.readDDCAdvancedState(for: display.id) { [weak self] state in
+            Task { @MainActor [weak self] in
+                self?.ddcAdvancedByDisplay[display.id] = state
+            }
+        }
+    }
+
+    func previewDDCValue(code: UInt8, value: Double, for display: DisplayInfo) {
+        displayManager?.setDDCValue(code: code, normalizedValue: value, for: display.id, commit: false)
+    }
+
+    func commitDDCValue(code: UInt8, value: Double, for display: DisplayInfo, updateState: (inout DDCAdvancedState) -> Void) {
+        displayManager?.setDDCValue(code: code, normalizedValue: value, for: display.id, commit: true)
+        var current = ddcAdvancedByDisplay[display.id] ?? DDCAdvancedState()
+        updateState(&current)
+        ddcAdvancedByDisplay[display.id] = current
+    }
+
+    func selectDDCInputSource(_ vcpValue: UInt16, for display: DisplayInfo) {
+        displayMessage = nil
+        displayManager?.selectDDCInputSource(vcpValue, for: display.id) { [weak self] ok in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if ok {
+                    var current = self.ddcAdvancedByDisplay[display.id] ?? DDCAdvancedState()
+                    current.currentInputSource = vcpValue
+                    self.ddcAdvancedByDisplay[display.id] = current
+                    self.displayMessage = "已向 \(display.name) 发送切换输入源指令（0x\(String(vcpValue, radix: 16).uppercased())）。"
+                } else {
+                    self.displayMessage = "显示器未响应 DDC 输入源切换指令（部分型号或转接线可能禁用 0x60）。"
+                }
+            }
+        }
+    }
+
+    func addCustomInputSource(name: String, vcpValue: UInt16, for display: DisplayInfo) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        pref.customInputSources.append(CustomInputSourceItem(name: trimmed, vcpValue: vcpValue))
+        configuration.displayPreferences[display.storageKey] = pref
+        saveConfiguration()
+    }
+
+    func removeCustomInputSource(id: UUID, for display: DisplayInfo) {
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        pref.customInputSources.removeAll { $0.id == id }
+        configuration.displayPreferences[display.storageKey] = pref
+        saveConfiguration()
+    }
+
+    func setDDCPowerMode(_ value: UInt16, for display: DisplayInfo) {
+        displayMessage = nil
+        displayManager?.setDDCPowerMode(value, for: display.id) { [weak self] ok in
+            Task { @MainActor [weak self] in
+                if !ok {
+                    self?.displayMessage = "该外接显示器未响应电源控制 DDC（0xD6）。"
+                }
+            }
+        }
+    }
+
+    func performDDCFactoryReset(for display: DisplayInfo) {
+        displayMessage = nil
+        displayManager?.performDDCFactoryReset(for: display.id) { [weak self] ok in
+            Task { @MainActor [weak self] in
+                self?.displayMessage = ok
+                    ? "已向 \(display.name) 下发硬件出厂重置指令。"
+                    : "显示器未响应出厂重置 DDC（0x04）。"
+            }
+        }
+    }
+
+    // MARK: - MiniMax AI 智能调色助手
+
+    func saveMiniMaxAPIKey(_ rawKey: String) {
+        miniMaxMessage = nil
+        do {
+            try KeychainStore.saveAPIKey(rawKey)
+            miniMaxAPIKeyConfigured = KeychainStore.hasAPIKey()
+            miniMaxMessage = miniMaxAPIKeyConfigured ? "MiniMax API Key 已安全保存至系统 Keychain。" : "已清除本地保存的 API Key。"
+        } catch {
+            miniMaxMessage = error.localizedDescription
+        }
+    }
+
+    func clearMiniMaxAPIKey() {
+        miniMaxMessage = nil
+        do {
+            try KeychainStore.deleteAPIKey()
+            miniMaxAPIKeyConfigured = false
+            miniMaxMessage = "已从系统 Keychain 移除 MiniMax API Key。"
+        } catch {
+            miniMaxMessage = error.localizedDescription
+        }
+    }
+
+    func updateMiniMaxPreference(_ mutate: (inout MiniMaxPreference) -> Void) {
+        mutate(&configuration.miniMax)
+        saveConfiguration()
+    }
+
+    func analyzeDisplayColorWithMiniMax(for display: DisplayInfo, userIntent: String) async {
+        guard !isAnalyzingMiniMax else { return }
+        isAnalyzingMiniMax = true
+        miniMaxMessage = nil
+        defer { isAnalyzingMiniMax = false }
+
+        do {
+            let recommendation = try await MiniMaxColorAdvisorService.analyzeAndRecommend(
+                preference: configuration.miniMax,
+                display: display,
+                frontmostAppName: activeFrontmostAppName,
+                ambientReading: latestAmbientReading,
+                userIntent: userIntent
+            )
+            miniMaxRecommendation = recommendation
+        } catch {
+            miniMaxMessage = error.localizedDescription
+        }
+    }
+
+    func applyMiniMaxRecommendation(_ rec: AIColorRecommendation, for display: DisplayInfo) {
+        setBrightness(rec.brightness, for: display)
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        pref.colorAdjustEnabled = true
+        pref.colorTemperatureKelvin = rec.colorTemperatureKelvin
+        pref.gammaAdjust = rec.gamma
+        pref.imageAdjustment.contrast = rec.contrast
+        pref.imageAdjustment.gainRed = rec.gainRed
+        pref.imageAdjustment.gainGreen = rec.gainGreen
+        pref.imageAdjustment.gainBlue = rec.gainBlue
+        configuration.displayPreferences[display.storageKey] = pref
+        saveConfiguration()
+        recomputeAllDisplayColors()
+        displayMessage = "已应用 MiniMax AI 推荐调色（\(Int(rec.colorTemperatureKelvin.rounded()))K · 亮度 \(Int((rec.brightness * 100).rounded()))%）。"
+    }
+
+    func saveMiniMaxRecommendationAsAppRule(
+        _ rec: AIColorRecommendation,
+        bundleID: String,
+        appName: String
+    ) {
+        let adj = ImageAdjustmentPreference(
+            contrast: rec.contrast,
+            gain: 1.0,
+            gamma: rec.gamma,
+            gainRed: rec.gainRed,
+            gainGreen: rec.gainGreen,
+            gainBlue: rec.gainBlue
+        )
+        let rule = PerAppColorRule(
+            bundleID: bundleID,
+            appName: appName,
+            enabled: true,
+            mode: .custom,
+            colorTemperatureKelvin: rec.colorTemperatureKelvin,
+            brightnessOffset: 0.0,
+            imageAdjustment: adj
+        )
+        addPerAppColorRule(rule)
+        miniMaxMessage = "已保存为「\(appName)」的专属调色规则。"
+    }
+
+    private func resolveColorOutput(
+        for display: DisplayInfo,
+        preferenceOverride: DisplayPreference? = nil,
+        brightnessOverride: Double? = nil
+    ) -> EffectiveColorOutput {
+        let pref = preferenceOverride ?? configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        let activeBrightness = brightnessOverride ?? display.brightness
+        let swBrightness: Double = {
+            switch display.brightnessMode {
+            case .native, .ddc:
+                return 1.0
+            case .combined:
+                return CombinedBrightnessMath.decompose(activeBrightness).softwareBrightness
+            case .software:
+                return min(max(activeBrightness, ColorTemperatureMath.minSoftwareBrightness), 1.0)
+            }
+        }()
+
+        return ColorPipelineEngine.resolve(
+            displayPreference: pref,
+            effectiveSoftwareBrightness: swBrightness,
+            eyeCare: configuration.eyeCare,
+            ambientCamera: configuration.ambientCamera,
+            ambientReading: latestAmbientReading,
+            frontmostBundleID: activeFrontmostBundleID,
+            perAppRules: configuration.perAppColorRules
+        )
+    }
+
+    func recomputeAllDisplayColors() {
+        guard let displayManager else { return }
+        var updatedSources: [CGDirectDisplayID: EffectiveColorSource] = [:]
+        for display in displays {
+            let output = resolveColorOutput(for: display)
+            displayManager.applyResolvedColorOutput(output, for: display)
+            updatedSources[display.id] = output.source
+        }
+        if updatedSources != activeColorSourceByDisplay {
+            activeColorSourceByDisplay = updatedSources
+        }
+    }
+
+    private func syncEyeCareTimer() {
+        eyeCareTimer?.invalidate()
+        eyeCareTimer = nil
+        if configuration.eyeCare.enabled && configuration.eyeCare.scheduleEnabled {
+            eyeCareTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.recomputeAllDisplayColors()
+                }
+            }
+        }
+    }
+
+    private func syncAppColorController() {
+        let hasActiveRules = configuration.perAppColorRules.contains(where: \.enabled)
+        appColorController?.updateMonitoring(enabled: hasActiveRules)
+        if hasActiveRules, let front = appColorController?.refreshFrontmostNow() {
+            activeFrontmostBundleID = front.bundleID
+            activeFrontmostAppName = front.appName
+        } else {
+            activeFrontmostBundleID = nil
+            activeFrontmostAppName = nil
+        }
+    }
+
+    private func syncAmbientCameraService() {
+        refreshAvailableCameras()
+        guard configuration.ambientCamera.enabled else {
+            ambientCameraService.stop()
+            return
+        }
+        ambientCameraService.start(
+            intervalSeconds: configuration.ambientCamera.sampleIntervalSeconds,
+            preferredCameraUniqueID: configuration.ambientCamera.preferredCameraUniqueID
+        ) { [weak self] result in
+            Task { @MainActor [weak self] in
+                self?.handleAmbientSampleResult(result, forceApply: false)
+            }
+        }
+    }
+
+    private func handleAmbientSampleResult(_ result: Result<AmbientLightReading, Error>, forceApply: Bool) {
+        switch result {
+        case .success(let reading):
+            latestAmbientReading = reading
+            ambientCameraMessage = nil
+            let isColorAccurateAppActive: Bool = {
+                guard let bid = activeFrontmostBundleID else { return false }
+                return configuration.perAppColorRules.contains {
+                    $0.enabled && $0.mode == .colorAccuratePassthrough && $0.bundleID.caseInsensitiveCompare(bid) == .orderedSame
+                }
+            }()
+            if !isColorAccurateAppActive,
+               (configuration.ambientCamera.enabled || forceApply),
+               configuration.ambientCamera.autoBrightnessEnabled {
+                for display in displays {
+                    let target = AmbientAdaptationMath.recommendedBrightness(
+                        luma: reading.luma,
+                        currentBrightness: display.brightness,
+                        sensitivity: configuration.ambientCamera.brightnessSensitivity
+                    )
+                    if abs(target - display.brightness) >= 0.015 {
+                        setBrightness(target, for: display)
+                    }
+                }
+            }
+            recomputeAllDisplayColors()
+        case .failure(let error):
+            ambientCameraMessage = error.localizedDescription
+        }
     }
 
     // MARK: - 软件热更新（GitHub Releases）

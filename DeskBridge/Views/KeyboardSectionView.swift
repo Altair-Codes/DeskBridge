@@ -82,6 +82,19 @@ struct KeyboardSectionView: View {
                 LabeledContent("目标键盘", value: state.selectedDevice?.name ?? "未选择")
                     .font(.subheadline)
 
+                Toggle(
+                    "启动 / 重启软件或开机时自动启用单键映射",
+                    isOn: Binding(
+                        get: { state.configuration.singleKeyMappingEnabled },
+                        set: { state.setRememberedSingleKeyAutoStart($0) }
+                    )
+                )
+                .font(.subheadline)
+
+                Text("开启后即使重启 DeskBridge、重插 USB 接收器或开机重登，都会自动追踪同一把键盘并秒级恢复键位。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 if state.hasRecovery, !state.isRecoveryDeviceOnline, let rec = state.recoveryDevice {
                     Text("检测到旧的离线设备恢复记录（Vendor: \(hex(rec.vendorID))  Product: \(hex(rec.productID))  Location: \(hex(rec.locationID))）。该设备当前未连接，且断开或重启后系统已自动失效；请先清除该记录或直接选择下方新键盘。")
                         .font(.caption)

@@ -31,10 +31,17 @@
 
 ## 核心功能矩阵
 
-### 1. 全能显示器控制与通用 HiDPI
-- **亮度控制**：内建屏幕调用原生 `DisplayServices`；外接显示器通过 Apple Silicon `IOAVService` / Intel I2C 下发 **DDC/CI 硬件背光**（VCP `0x10`），硬件不支持时自动降级为无闪烁软件 Gamma 调光，并支持 `0%–20%` 软件微调 + `20%–100%` 硬件背光的软硬协同「组合亮度」。
-- **刷新率一键切换**：读取当前分辨率下可用刷新率（60 / 75 / 100 / 120 / 144Hz 等），菜单栏即可快速切换。
-- **色彩与描述文件**：支持枚举与切换系统 **ColorSync ICC 描述文件**、DDC 硬件对比度（VCP `0x12`）以及可选软件色温（2700K–9000K）/ Gamma 微调，支持一键还原。
+### 1. 全能显示器控制与通用 HiDPI · 智能护眼 · 原彩
+- **亮度与完整硬件 DDC/CI**：内建屏幕调用原生 `DisplayServices`；外接显示器通过 Apple Silicon `IOAVService` / Intel I2C 下发 **DDC/CI 硬件背光**（VCP `0x10`），支持 `0%–20%` 软件超暗调光 + `20%–100%` 硬件背光的软硬协同「组合亮度」，并支持 DDC **对比度、R/G/B 增益、R/G/B 黑电平、背光/电源控制、出厂重置与输入源切换**（DP 1/2、HDMI 1/2/3、USB-C/TB 1–4 及自定义 VCP 码）。
+- **专业显示模式、VRR、色深、旋转与欠扫描**：
+  - 查看完整显示模式列表与收藏（区分默认 `D` / 原生 `N` / 当前 `C` 及纵横比 / `HiDPI` / 帧率 / 位深标签）；
+  - 一键切换固定刷新率与 **VRR 可变刷新率**（如 `48–165Hz`）、**`8-bit / 10-bit` 色深**、**`0°/90°/180°/270°` 屏幕旋转**（附 15 秒倒计时自动防误旋还原浮窗）及 **欠扫描（`85%–100%`）**。
+- **精细图像微调与描述文件**：支持枚举与切换系统 **ColorSync ICC 描述文件**，并支持总对比度、总增益、总伽马、色温（2700K–9000K）与 **分通道 R/G/B 伽马和增益** 微调，支持一键还原。
+- **定时护眼、摄像头环境光原彩、按 App 专属调色与可选 AI 助手**：
+  - **定时护眼**：支持手动一键开启或按时段（含跨午夜时段）自动平滑渐入/渐出暖色护眼；
+  - **摄像头环境光感知与模拟原彩（默认关闭）**：检测到本地/USB 物理摄像头（自动忽略手机连续互通相机）并经手动开启后，按选定间隔（15/30/60/120 秒）瞬时抓拍**单帧环境光与 RGB 色彩比例并立刻释放摄像头**，自动平滑调节显示器亮度与原彩白平衡；
+  - **按指定 App 自动调色（最高优先）**：零权限监听前台软件切换，支持「色彩准确直通（自动暂停护眼与原彩）」或「专属色温/对比度/RGB/ICC 方案」，离开即自动还原；
+  - **可选 MiniMax AI 智能调色助手**：用户自行填入 API Key（安全存于系统 Keychain）并自定义模型（默认 `MiniMax-M4`），仅发送纯数值光线比例与显示器上下文推荐配色，绝不上传摄像头图像。
 - **通用单管线原生 HiDPI（1K / 2K / 2.5K / 3K / 超宽屏 / 4K+）**：
   - 通过硬件 EDID、`CoreDisplay` 与 `IOMobileFramebuffer` / `AppleCLCD2` 读取真实物理像素，兜底推导时主动剔除 Override `2×` 缓冲防止误判；
   - 对 1K / 2K / 2.5K / 3K / 超宽屏等默认缺少实用 HiDPI 档位的显示器，一键写入**精简成对系统 Display Override**（16 字节 HiDPI + 8 字节同尺寸渲染缓冲声明，默认收敛至 ≤ 4 档，超宽屏自动补充 `≤ 3072px` 安全宽度），解锁**原分辨率 `2×` HiDPI**（如 1K `1920×1080`、2K `2560×1440`、3K `3000×2000`）；
@@ -44,7 +51,7 @@
 
 ### 2. 外接键盘单键与自定义组合键映射
 - **单设备安全隔离**：严格比对 `VendorID` / `ProductID` / `LocationID`，单键映射**仅作用于所选外接蓝牙/外接键盘**，绝不误改 MacBook 内置键盘。
-- **启动自动记忆与热插拔自动恢复**：持久化记住单键映射开启状态与自定义规则，App 重启或外接键盘重新接入后通过幂等事务对账自动生效，无需每次手动重开；暂停、退出或异常中断重启后自动安全恢复。
+- **启动/开机自动开启与端口漂移自愈**：持久化记住开启状态与「启动/开机时自动启用单键映射」开关，即便重启电脑、升级版本或 USB/2.4G 接收器重插导致 `LocationID` 变化，也能通过同型号追踪与启动退避重试自动无感重新生效。
 - **自定义单键规则**：默认提供 Windows 转 Mac 布局（物理 `Alt → Command ⌘`、`Win → Option ⌥`），并支持自由增删单键规则及一键预设（如 `Caps Lock → Esc / Control`、`Menu → 右 Command`）。
 - **自定义组合快捷键映射（可选）**：支持直接按下录制或手动选择组合键，内置 Windows 编辑（`Ctrl+C/V/X/Z/A`）、`Home/End` 行首行尾、Vim `⌥+HJKL` 方向键等预设包；支持切换「始终全局生效 / 仅外接键盘在线时生效」及「应用例外列表」。
 
@@ -66,10 +73,10 @@
 
 ```mermaid
 flowchart TB
-    UI["交互与常驻入口层<br/>状态栏 & Dock 双入口 · 液态玻璃 / 经典双主题主控台 · 15 秒 HiDPI 独立确认浮窗"]
-    Core["DeskBridgeCore（Swift 6 零依赖纯逻辑引擎）<br/>HiDPICalculator · DisplayModeSelector · ModeSwitchVerification<br/>MappingTransaction · KeyboardShortcutEngine · MouseScrollEngine · CombinedBrightnessMath"]
-    Services["原生系统服务层（按需权限 · 零驻留守护进程）<br/>DisplayManager + SkyLightDisplayService · KeyboardDeviceManager + KeyboardShortcutController<br/>MouseScrollController · AppUpdater（SHA-256 热更新）"]
-    OS["macOS 15–27 系统与硬件底层（Universal 2: arm64 + x86_64）<br/>CoreDisplay / IOMobileFramebuffer / AppleCLCD2 / SkyLight / DDC-CI<br/>IOKit HID hidutil / 按需 CGEventTap"]
+    UI["交互与常驻入口层<br/>状态栏 & Dock 双入口 · 液态玻璃 / 经典双主题主控台 · 15 秒 HiDPI/旋转确认浮窗"]
+    Core["DeskBridgeCore（Swift 6 零依赖纯逻辑引擎）<br/>HiDPICalculator · DisplayModeSelector · ModeSwitchVerification · ColorPipelineEngine<br/>MappingTransaction（漂移自愈） · KeyboardShortcutEngine · MouseScrollEngine · CombinedBrightnessMath"]
+    Services["原生系统服务层（按需权限 · 零驻留守护进程）<br/>DisplayManager + SkyLightDisplayService + AmbientLightCameraService + AppColorProfileController<br/>KeyboardDeviceManager + KeyboardShortcutController · MouseScrollController · Keychain + MiniMax · AppUpdater"]
+    OS["macOS 15–27 系统与硬件底层（Universal 2: arm64 + x86_64）<br/>CoreDisplay / IOMobileFramebuffer / AppleCLCD2 / SkyLight / MonitorPanel / DDC-CI<br/>IOKit HID hidutil / 按需 CGEventTap / AVFoundation 单帧采集 / Security Keychain"]
 
     UI --> Core
     UI --> Services
@@ -112,7 +119,10 @@ flowchart LR
 
 | 功能模块 | 所需权限 | DeskBridge 的边界承诺 |
 | --- | --- | --- |
-| 显示器亮度 / 刷新率 / 色彩 / HiDPI | **无需额外系统权限** | 仅调用系统图形与 IOKit 显示接口 |
+| 显示器亮度 / 模式 / VRR / 色深 / 旋转 / HiDPI | **无需额外系统权限** | 仅调用系统图形与 IOKit 显示接口 |
+| 按 App 自动调色（前台窗口监听） | **无需额外系统权限** | 通过 `NSWorkspace` 通知识别当前活跃应用；无启用规则时自动注销 |
+| 摄像头环境光感知与模拟原彩（默认关闭） | **仅手动开启时按需申请「相机」** | 每次低频抓取单帧亮度/RGB 均值后立刻关闭摄像头，不录制、不保存、不上传图像；默认屏蔽手机相机 |
+| 可选 MiniMax AI 智能调色助手 | **无需系统权限（用户自填 Key 存 Keychain）** | 仅提交显示器规格、时间与纯数值光线/RGB 比例，绝不上传摄像头图像 |
 | 外接键盘单键映射（含自定义单键） | **无需辅助功能权限** | 通过 `hidutil` 按设备级属性写入，**绝不读取或记录按键内容** |
 | 自定义组合快捷键映射（可选） | **仅开启且有启用规则时按需申请「辅助功能」** | 关闭、无规则或外接离线休眠时立即销毁 `CGEventTap`；所有匹配仅在本地完成，不记录内容 |
 | 外接鼠标滚轮反向与平滑 | **仅启用时按需申请「辅助功能」** | 鼠标引擎的 `CGEventTap` 仅订阅 `scrollWheel` 事件 |

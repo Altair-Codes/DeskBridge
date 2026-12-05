@@ -4,9 +4,34 @@ import Foundation
 
 final class DisplayColorService {
     private var modifiedDisplays = Set<CGDirectDisplayID>()
+    private var savedICCURLBeforeAppRule: [CGDirectDisplayID: URL] = [:]
 
     func availableProfiles(for displayID: CGDirectDisplayID) -> [ColorProfileOption] {
         Self.enumerateAvailableProfiles(for: displayID)
+    }
+
+    func applyAppICCProfileIfNeeded(targetPath: String?, for displayID: CGDirectDisplayID) {
+        if let targetPath, !targetPath.isEmpty {
+            if savedICCURLBeforeAppRule[displayID] == nil, let current = Self.currentProfileURL(for: displayID) {
+                savedICCURLBeforeAppRule[displayID] = current
+            }
+            let targetURL = URL(fileURLWithPath: targetPath)
+            if Self.currentProfileURL(for: displayID)?.standardizedFileURL.path != targetURL.standardizedFileURL.path {
+                _ = setProfile(url: targetURL, for: displayID)
+            }
+        } else if let originalURL = savedICCURLBeforeAppRule.removeValue(forKey: displayID) {
+            if Self.currentProfileURL(for: displayID)?.standardizedFileURL.path != originalURL.standardizedFileURL.path {
+                _ = setProfile(url: originalURL, for: displayID)
+            }
+        }
+    }
+
+    func restoreAllAppICCProfiles() {
+        let snapshot = savedICCURLBeforeAppRule
+        savedICCURLBeforeAppRule.removeAll()
+        for (displayID, originalURL) in snapshot {
+            _ = setProfile(url: originalURL, for: displayID)
+        }
     }
 
     static func enumerateAvailableProfiles(for displayID: CGDirectDisplayID) -> [ColorProfileOption] {
@@ -108,7 +133,14 @@ final class DisplayColorService {
             gamma: effectiveGamma,
             kelvin: effectiveKelvin
         )
+        applyGammaLUT(lut, to: displayID)
+    }
 
+    func applyEffectiveColorOutput(_ output: EffectiveColorOutput, to displayID: CGDirectDisplayID) {
+        applyGammaLUT(output.buildLUT(entries: 256), to: displayID)
+    }
+
+    private func applyGammaLUT(_ lut: GammaLUT, to displayID: CGDirectDisplayID) {
         if lut.isIdentity {
             if modifiedDisplays.remove(displayID) != nil {
                 var red = lut.red
@@ -129,6 +161,7 @@ final class DisplayColorService {
     }
 
     func restoreAllColorAdjustments() {
+        restoreAllAppICCProfiles()
         guard !modifiedDisplays.isEmpty else { return }
         modifiedDisplays.removeAll()
         CGDisplayRestoreColorSyncSettings()

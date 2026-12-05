@@ -7,8 +7,10 @@ import SwiftUI
 @MainActor
 final class HiDPIConfirmationPanelController {
     fileprivate final class StateModel: ObservableObject {
+        @Published var title: String = ""
         @Published var displayName: String = ""
         @Published var modeSummary: String = ""
+        @Published var detailMessage: String = ""
         @Published var remainingSeconds: Int = 15
         @Published var isReverting: Bool = false
     }
@@ -22,13 +24,19 @@ final class HiDPIConfirmationPanelController {
         displayID: CGDirectDisplayID,
         displayName: String,
         appliedDescriptor: DisplayModeDescriptor?,
+        customTitle: String? = nil,
+        customSummary: String? = nil,
+        customDetail: String? = nil,
         timeoutSeconds: Int = 15,
         onRevert: @escaping @MainActor () async -> Void
     ) {
         dismissWithoutAction()
 
         state.displayName = displayName
-        if let appliedDescriptor {
+        state.title = customTitle ?? "确认 \(displayName) 显示效果"
+        if let customSummary {
+            state.modeSummary = customSummary
+        } else if let appliedDescriptor {
             let scaleLabel = appliedDescriptor.isNativeHiDPI ? "HiDPI 2×" : "1×"
             let rateLabel = appliedDescriptor.refreshRate > 0
                 ? String(format: " @ %.0fHz", appliedDescriptor.refreshRate.rounded())
@@ -37,6 +45,7 @@ final class HiDPIConfirmationPanelController {
         } else {
             state.modeSummary = "原生 HiDPI 已应用"
         }
+        state.detailMessage = customDetail ?? "如果发现画面模糊、鼠标变小、桌面整体缩小或明显卡顿，请点「立即还原」，或等待倒计时结束自动恢复原模式。"
         state.remainingSeconds = max(5, timeoutSeconds)
         state.isReverting = false
         onRevertHandler = onRevert
@@ -160,7 +169,7 @@ private struct ConfirmationCardView: View {
                     .foregroundStyle(.tint)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("确认 \(state.displayName) 显示效果")
+                    Text(state.title)
                         .font(.headline)
                     Text(state.modeSummary)
                         .font(.caption)
@@ -178,7 +187,7 @@ private struct ConfirmationCardView: View {
                     .background(Color.primary.opacity(0.08), in: Capsule())
             }
 
-            Text("如果发现画面模糊、鼠标变小、桌面整体缩小或明显卡顿，请点「立即还原」，或等待倒计时结束自动恢复原模式。")
+            Text(state.detailMessage)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
