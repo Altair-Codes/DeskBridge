@@ -81,8 +81,11 @@ final class AppState {
     @ObservationIgnored private let mouseController = MouseScrollController()
     @ObservationIgnored private let shortcutController = KeyboardShortcutController()
     @ObservationIgnored private let updater = AppUpdater()
+    @ObservationIgnored private let hiDPIConfirmationPanel = HiDPIConfirmationPanelController()
     @ObservationIgnored private var pendingSaveWorkItem: DispatchWorkItem?
     @ObservationIgnored private var loadingColorProfileDisplayIDs = Set<CGDirectDisplayID>()
+    @ObservationIgnored private var autoApplyBlockedDevice: DeviceIdentity?
+    @ObservationIgnored var onIconVisibilityChanged: ((_ showMenuBarIcon: Bool, _ showDockIcon: Bool) -> Void)?
 
     init() {
         URLCache.shared.memoryCapacity = 0
@@ -124,12 +127,23 @@ final class AppState {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshAll()
+                guard let self else { return }
+                self.autoApplyBlockedDevice = nil
+                self.refreshAll()
+                if self.configuration.singleKeyMappingEnabled {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    self.refreshDevices()
+                    self.reconcileRememberedSingleKeyMappingIfNeeded()
+                }
             }
         }
 
         refreshAll()
-        recoverOnStart()
+        if configuration.singleKeyMappingEnabled {
+            reconcileRememberedSingleKeyMappingIfNeeded()
+        } else {
+            recoverOnStart()
+        }
         syncMouseController()
         syncShortcutController()
         sampleMemoryFootprint()
@@ -208,9 +222,14 @@ final class AppState {
         return shortcutMappingActive ? "运行中" : "未激活"
     }
 
+    var isSingleKeyAutoApplyWaitingForDevice: Bool {
+        configuration.singleKeyMappingEnabled && !mappingActive && selectedDevice == nil
+    }
+
     var keyboardStatus: String {
         if errorMessage != nil { return "异常" }
         if mappingActive { return "已应用（待按键验证）" }
+        if isSingleKeyAutoApplyWaitingForDevice { return "等待键盘连接" }
         if hasRecovery { return "恢复待处理" }
         if devices.isEmpty { return "未检测到键盘" }
         if devices.allSatisfy({ $0.builtIn == true }) { return "未连接外接键盘" }
@@ -226,7 +245,10 @@ final class AppState {
             return "单键规则已修改，点击「重新应用键位」立即写入设备。"
         }
         if mappingActive {
-            return "已向目标设备写入 \(appliedSingleKeyMappings.count) 条单键映射；请按键验证，内置键盘不受影响。"
+            return "已向目标设备写入 \(appliedSingleKeyMappings.count) 条单键映射并记住开启状态（重启、唤醒或重连后自动应用）；内置键盘不受影响。"
+        }
+        if isSingleKeyAutoApplyWaitingForDevice {
+            return "已记住单键映射开启状态；连接所选外接键盘后将自动应用。"
         }
         guard let device = selectedDevice, let identity = device.matchingIdentity else {
             return "请选择可识别的外接键盘。"
@@ -302,17 +324,27 @@ final class AppState {
     }
 
     func prepareForTermination() -> Bool {
+        hiDPIConfirmationPanel.dismissWithoutAction()
         flushPendingSave()
         if hasRecovery {
-            do {
-                try transaction.restore()
+            if isRecoveryDeviceOnline {
+                do {
+                    try transaction.restore()
+                    mappingActive = false
+                    appliedSingleKeyMappings = []
+                    mappingMessage = nil
+                    refreshRecoveryState()
+                } catch {
+                    mappingMessage = "退出前恢复键盘映射失败：\(error.localizedDescription)"
+                    refreshRecoveryState()
+                    return false
+                }
+            } else {
+                // 设备已拔出离线时，macOS 已清空挥发性 HID 映射，直接清理日志而不阻断退出/热更新
+                try? journal.remove()
                 mappingActive = false
-                mappingMessage = nil
+                appliedSingleKeyMappings = []
                 refreshRecoveryState()
-            } catch {
-                mappingMessage = "退出前恢复键盘映射失败：\(error.localizedDescription)"
-                refreshRecoveryState()
-                return false
             }
         }
         mouseController.shutdown()
@@ -335,10 +367,18 @@ final class AppState {
         if current != devices {
             devices = current
         }
+        if selectedDevice == nil {
+            autoApplyBlockedDevice = nil
+        }
         if mappingActive && selectedDevice == nil {
             mappingActive = false
             appliedSingleKeyMappings = []
-            mappingMessage = "键盘已断开；恢复记录已保留，请重新连接后暂停映射。"
+            mappingMessage = configuration.singleKeyMappingEnabled
+                ? "键盘已断开；重新连接后将自动恢复单键映射。"
+                : "键盘已断开；恢复记录已保留，请重新连接后暂停映射。"
+        }
+        if configuration.singleKeyMappingEnabled && !mappingActive && selectedDevice != nil {
+            reconcileRememberedSingleKeyMappingIfNeeded()
         }
         syncShortcutController()
     }
@@ -374,9 +414,13 @@ final class AppState {
             refreshRecoveryState()
         }
         configuration.selectedDevice = device.matchingIdentity
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         saveConfiguration()
         syncShortcutController()
+        if configuration.singleKeyMappingEnabled {
+            reconcileRememberedSingleKeyMappingIfNeeded()
+        }
     }
 
     func applyWindowsKeyboard() {
@@ -388,6 +432,7 @@ final class AppState {
               let identity = selectedDevice?.matchingIdentity,
               case .valid(let mappings) = activeSingleKeyValidation else { return }
         mappingBusy = true
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         let tx = transaction
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -401,7 +446,11 @@ final class AppState {
                 case .success:
                     self.mappingActive = true
                     self.appliedSingleKeyMappings = mappings
+                    self.configuration.singleKeyMappingEnabled = true
+                    self.configuration.preferredMode = .windows
+                    self.autoApplyBlockedDevice = nil
                     self.mappingMessage = nil
+                    self.saveConfiguration()
                 case .failure(let error):
                     self.mappingMessage = "无法启用映射：\(error.localizedDescription)"
                 }
@@ -418,6 +467,7 @@ final class AppState {
             return
         }
         mappingBusy = true
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         let tx = transaction
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -443,7 +493,11 @@ final class AppState {
                 case .success:
                     self.mappingActive = true
                     self.appliedSingleKeyMappings = mappings
+                    self.configuration.singleKeyMappingEnabled = true
+                    self.configuration.preferredMode = .windows
+                    self.autoApplyBlockedDevice = nil
                     self.mappingMessage = nil
+                    self.saveConfiguration()
                 case .failure(let error):
                     self.mappingActive = false
                     self.appliedSingleKeyMappings = []
@@ -457,6 +511,7 @@ final class AppState {
     func restoreKeyboardMapping() {
         guard !mappingBusy else { return }
         mappingBusy = true
+        autoApplyBlockedDevice = nil
         let tx = transaction
         Task.detached(priority: .userInitiated) { [weak self] in
             let result: Result<Void, Error> = Result {
@@ -469,9 +524,58 @@ final class AppState {
                 case .success:
                     self.mappingActive = false
                     self.appliedSingleKeyMappings = []
+                    self.configuration.singleKeyMappingEnabled = false
+                    self.configuration.preferredMode = .unchanged
+                    self.autoApplyBlockedDevice = nil
                     self.mappingMessage = nil
+                    self.saveConfiguration()
                 case .failure(let error):
                     self.mappingMessage = "无法恢复映射：\(error.localizedDescription)"
+                }
+                self.refreshRecoveryState()
+            }
+        }
+    }
+
+    func disableRememberedSingleKeyMapping() {
+        configuration.singleKeyMappingEnabled = false
+        configuration.preferredMode = .unchanged
+        autoApplyBlockedDevice = nil
+        mappingMessage = nil
+        if hasRecovery, !isRecoveryDeviceOnline {
+            try? journal.remove()
+            refreshRecoveryState()
+        }
+        saveConfiguration()
+    }
+
+    private func reconcileRememberedSingleKeyMappingIfNeeded() {
+        guard configuration.singleKeyMappingEnabled,
+              !mappingBusy,
+              let identity = selectedDevice?.matchingIdentity,
+              identity.isCompatibleGroup(in: devices),
+              autoApplyBlockedDevice != identity,
+              case .valid(let mappings) = activeSingleKeyValidation else {
+            return
+        }
+        mappingBusy = true
+        let tx = transaction
+        Task.detached(priority: .utility) { [weak self] in
+            let result: Result<MappingReconcileOutcome, Error> = Result {
+                try tx.reconcile(device: identity, mappings: mappings)
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.mappingBusy = false
+                switch result {
+                case .success:
+                    self.mappingActive = true
+                    self.appliedSingleKeyMappings = mappings
+                    self.autoApplyBlockedDevice = nil
+                    self.mappingMessage = nil
+                case .failure(let error):
+                    self.autoApplyBlockedDevice = identity
+                    self.mappingMessage = "自动应用单键映射失败：\(error.localizedDescription)"
                 }
                 self.refreshRecoveryState()
             }
@@ -484,6 +588,7 @@ final class AppState {
             try journal.remove()
             mappingActive = false
             appliedSingleKeyMappings = []
+            autoApplyBlockedDevice = nil
             mappingMessage = "已清除离线设备的历史恢复记录，现在可选择键盘并启用映射。"
         } catch {
             mappingMessage = "无法清除恢复记录：\(error.localizedDescription)"
@@ -502,6 +607,7 @@ final class AppState {
         configuration.singleKeyMappings.append(
             SingleKeyRule(sourceUsage: sourceUsage, destinationUsage: destinationUsage, enabled: true)
         )
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         saveConfiguration()
         return nil
@@ -510,12 +616,14 @@ final class AppState {
     func toggleSingleKeyRule(id: UUID, enabled: Bool) {
         guard let idx = configuration.singleKeyMappings.firstIndex(where: { $0.id == id }) else { return }
         configuration.singleKeyMappings[idx].enabled = enabled
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         saveConfiguration()
     }
 
     func removeSingleKeyRule(id: UUID) {
         configuration.singleKeyMappings.removeAll { $0.id == id }
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         saveConfiguration()
     }
@@ -527,6 +635,7 @@ final class AppState {
         }
         let outcome = SingleKeyMappingEngine.mergePreset(preset.rules, into: configuration.singleKeyMappings)
         configuration.singleKeyMappings = outcome.merged
+        autoApplyBlockedDevice = nil
         saveConfiguration()
         if outcome.addedCount > 0 {
             mappingMessage = "已添加 \(outcome.addedCount) 条单键预设\(outcome.skippedCount > 0 ? "（跳过 \(outcome.skippedCount) 条冲突项）" : "")。"
@@ -537,6 +646,7 @@ final class AppState {
 
     func resetSingleKeyRulesToMacDefault() {
         configuration.singleKeyMappings = SingleKeyRule.defaultMacLayout
+        autoApplyBlockedDevice = nil
         mappingMessage = nil
         saveConfiguration()
     }
@@ -827,7 +937,7 @@ final class AppState {
         refreshDisplays(probeDDC: false)
     }
 
-    /// 保持用户原有分辨率不变（如 2560×1440），原地开启系统原生 2× HiDPI
+    /// 保持用户原有分辨率不变（如 1080p / 2K / 3K），原地开启系统原生 2× HiDPI，并在切换成功后弹出 15 秒确认浮窗
     func enableInPlaceNativeHiDPI(for display: DisplayInfo) async {
         guard !isApplyingDisplayAction, let displayManager else { return }
         isApplyingDisplayAction = true
@@ -835,15 +945,18 @@ final class AppState {
         defer { isApplyingDisplayAction = false }
 
         do {
-            let msg = try await displayManager.enableInPlaceNativeHiDPI(for: display)
-            var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
-            pref.hiDPIEnabled = true
-            pref.preferredHiDPIWidth = display.inPlaceTargetWidth
-            pref.preferredHiDPIHeight = display.inPlaceTargetHeight
-            configuration.displayPreferences[display.storageKey] = pref
-            saveConfiguration()
+            let outcome = try await displayManager.enableInPlaceNativeHiDPI(for: display)
+            if outcome.requiresUserConfirmation || (outcome.appliedDescriptor?.isNativeHiDPI ?? false) {
+                var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+                pref.hiDPIEnabled = true
+                pref.preferredHiDPIWidth = outcome.appliedDescriptor?.logicalWidth ?? display.inPlaceTargetWidth
+                pref.preferredHiDPIHeight = outcome.appliedDescriptor?.logicalHeight ?? display.inPlaceTargetHeight
+                configuration.displayPreferences[display.storageKey] = pref
+                saveConfiguration()
+            }
             refreshDisplays(probeDDC: false)
-            displayMessage = msg
+            displayMessage = outcome.message
+            presentHiDPIConfirmationIfNeeded(outcome: outcome, storageKey: display.storageKey, displayManager: displayManager)
         } catch {
             displayMessage = error.localizedDescription
         }
@@ -856,31 +969,86 @@ final class AppState {
         defer { isApplyingDisplayAction = false }
 
         do {
-            let msg = try await displayManager.softReconnectAndActivateInPlaceHiDPI(for: display)
+            let outcome = try await displayManager.softReconnectAndActivateInPlaceHiDPI(for: display)
+            if outcome.requiresUserConfirmation || (outcome.appliedDescriptor?.isNativeHiDPI ?? false) {
+                var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+                pref.hiDPIEnabled = true
+                pref.preferredHiDPIWidth = outcome.appliedDescriptor?.logicalWidth ?? display.inPlaceTargetWidth
+                pref.preferredHiDPIHeight = outcome.appliedDescriptor?.logicalHeight ?? display.inPlaceTargetHeight
+                configuration.displayPreferences[display.storageKey] = pref
+                saveConfiguration()
+            }
             refreshDisplays(probeDDC: false)
-            displayMessage = msg
+            displayMessage = outcome.message
+            presentHiDPIConfirmationIfNeeded(outcome: outcome, storageKey: display.storageKey, displayManager: displayManager)
         } catch {
             displayMessage = error.localizedDescription
         }
     }
 
-    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) {
-        guard !isApplyingDisplayAction else { return }
+    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
         isApplyingDisplayAction = true
+        displayMessage = nil
         defer { isApplyingDisplayAction = false }
 
-        displayMessage = nil
-        guard let displayManager else { return }
-        if displayManager.applyHiDPIPreset(preset, for: display) {
+        let outcome = await displayManager.applyHiDPIPreset(preset, for: display)
+        if outcome.requiresUserConfirmation {
             var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
             pref.hiDPIEnabled = true
             pref.preferredHiDPIWidth = preset.logicalWidth
             pref.preferredHiDPIHeight = preset.logicalHeight
             configuration.displayPreferences[display.storageKey] = pref
             saveConfiguration()
-            refreshDisplays(probeDDC: false)
-        } else {
-            displayMessage = "切换至 \(preset.logicalWidth) × \(preset.logicalHeight) 原生 HiDPI 未成功，硬件带宽可能不支持该档位。"
+        }
+        refreshDisplays(probeDDC: false)
+        displayMessage = outcome.message
+        presentHiDPIConfirmationIfNeeded(outcome: outcome, storageKey: display.storageKey, displayManager: displayManager)
+    }
+
+    func recoverFromOversizedLoDPI(for display: DisplayInfo) async {
+        guard !isApplyingDisplayAction, let displayManager else { return }
+        isApplyingDisplayAction = true
+        displayMessage = nil
+        defer { isApplyingDisplayAction = false }
+
+        hiDPIConfirmationPanel.dismissWithoutAction()
+        let outcome = await displayManager.recoverFromOversizedLoDPI(for: display)
+        var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        pref.hiDPIEnabled = false
+        configuration.displayPreferences[display.storageKey] = pref
+        saveConfiguration()
+        refreshDisplays(probeDDC: false)
+        displayMessage = outcome.message
+    }
+
+    private func presentHiDPIConfirmationIfNeeded(
+        outcome: HiDPIActivationOutcome,
+        storageKey: String,
+        displayManager: DisplayManager
+    ) {
+        guard outcome.requiresUserConfirmation else { return }
+        hiDPIConfirmationPanel.present(
+            displayID: outcome.displayID,
+            displayName: outcome.displayName,
+            appliedDescriptor: outcome.appliedDescriptor
+        ) { [weak self] in
+            guard let self else { return }
+            if let snapshot = outcome.previousSnapshot {
+                let reverted = await displayManager.restoreSnapshot(snapshot, for: outcome.displayID)
+                var pref = self.configuration.displayPreferences[storageKey] ?? DisplayPreference()
+                pref.hiDPIEnabled = snapshot.isHiDPI
+                if snapshot.isHiDPI {
+                    pref.preferredHiDPIWidth = snapshot.logicalWidth
+                    pref.preferredHiDPIHeight = snapshot.logicalHeight
+                }
+                self.configuration.displayPreferences[storageKey] = pref
+                self.saveConfiguration()
+                self.refreshDisplays(probeDDC: false)
+                self.displayMessage = reverted
+                    ? "已自动还原切换前的显示模式：\(snapshot.summary)。"
+                    : "自动还原已尝试执行，请确认当前显示模式是否已恢复。"
+            }
         }
     }
 
@@ -936,9 +1104,10 @@ final class AppState {
         do {
             try await displayManager.installNativeHiDPI(for: display, resolutions: resolutions)
             if display.canSoftReconnect {
-                let msg = try await displayManager.softReconnectAndActivateInPlaceHiDPI(for: display)
+                let outcome = try await displayManager.softReconnectAndActivateInPlaceHiDPI(for: display)
                 refreshDisplays(probeDDC: false)
-                displayMessage = msg
+                displayMessage = outcome.message
+                presentHiDPIConfirmationIfNeeded(outcome: outcome, storageKey: display.storageKey, displayManager: displayManager)
             } else {
                 refreshDisplays(probeDDC: false)
                 displayMessage = "成对系统原生 HiDPI 配置已写入，请重新插拔一次显示器视频线（或注销重登）生效。"
@@ -1133,6 +1302,20 @@ final class AppState {
     func setThemePreference(_ preference: ThemePreference) {
         configuration.themePreference = preference
         saveConfiguration()
+    }
+
+    func setMenuBarIconVisible(_ visible: Bool) {
+        guard visible != configuration.showMenuBarIcon else { return }
+        configuration.showMenuBarIcon = visible
+        saveConfiguration()
+        onIconVisibilityChanged?(configuration.showMenuBarIcon, configuration.showDockIcon)
+    }
+
+    func setDockIconVisible(_ visible: Bool) {
+        guard visible != configuration.showDockIcon else { return }
+        configuration.showDockIcon = visible
+        saveConfiguration()
+        onIconVisibilityChanged?(configuration.showMenuBarIcon, configuration.showDockIcon)
     }
 
     func completeOnboarding() {

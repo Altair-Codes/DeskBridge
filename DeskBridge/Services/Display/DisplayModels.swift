@@ -65,17 +65,34 @@ struct DisplayInfo: Identifiable, Equatable {
     var colorTemperatureKelvin: Double
     var gammaAdjust: Double
 
-    /// 原地开启 HiDPI 时的目标逻辑分辨率（保持用户当前分辨率不变；若异常越界则回退物理原生分辨率）
+    /// 当前是否意外落入超过面板原生像素的 1× LoDPI 桌面（例如 2K 屏误切为 5120×2880 @ 1×）
+    var isOversizedLoDPI: Bool {
+        !isBuiltIn && ModeSwitchVerification.isOversizedLoDPI(
+            actualLogicalWidth: logicalWidth,
+            actualLogicalHeight: logicalHeight,
+            nativePixelWidth: nativePixelWidth,
+            nativePixelHeight: nativePixelHeight,
+            isHiDPI: isCurrentlyHiDPI
+        )
+    }
+
+    /// 原地开启 HiDPI 时的目标逻辑分辨率（保持用户当前分辨率不变；若处于超大 LoDPI 或异常越界则回退物理原生分辨率）
     var inPlaceTargetWidth: Int {
-        (logicalWidth >= 1280 && logicalWidth <= nativePixelWidth) ? logicalWidth : nativePixelWidth
+        guard !isOversizedLoDPI else { return nativePixelWidth }
+        return (logicalWidth >= 1280 && logicalWidth <= nativePixelWidth) ? logicalWidth : nativePixelWidth
     }
 
     var inPlaceTargetHeight: Int {
-        (logicalHeight >= 720 && logicalHeight <= nativePixelHeight) ? logicalHeight : nativePixelHeight
+        guard !isOversizedLoDPI else { return nativePixelHeight }
+        return (logicalHeight >= 720 && logicalHeight <= nativePixelHeight) ? logicalHeight : nativePixelHeight
     }
 
     var inPlaceTargetSummary: String {
         "\(inPlaceTargetWidth) × \(inPlaceTargetHeight)"
+    }
+
+    var backingSummary: String {
+        "\(backingPixelWidth) × \(backingPixelHeight)"
     }
 
     var canRestoreNativeLoDPI: Bool {
@@ -98,4 +115,30 @@ struct DisplayInfo: Identifiable, Equatable {
     var roleBadgeTitle: String {
         DisplayRoleClassifier.badgeTitle(isBuiltIn: isBuiltIn, role: arrangementRole)
     }
+}
+
+struct DisplayModeSnapshot: Equatable, Sendable {
+    let displayID: CGDirectDisplayID
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let refreshRate: Double
+    let isHiDPI: Bool
+    let skyLightModeNumber: Int32?
+
+    var summary: String {
+        let suffix = isHiDPI ? "HiDPI 2×" : "1×"
+        let rateText = refreshRate > 0 ? String(format: " @ %.0fHz", refreshRate.rounded()) : ""
+        return "\(logicalWidth) × \(logicalHeight)（\(suffix)\(rateText)）"
+    }
+}
+
+struct HiDPIActivationOutcome: Sendable {
+    let displayID: CGDirectDisplayID
+    let displayName: String
+    let message: String
+    let requiresUserConfirmation: Bool
+    let appliedDescriptor: DisplayModeDescriptor?
+    let previousSnapshot: DisplayModeSnapshot?
 }

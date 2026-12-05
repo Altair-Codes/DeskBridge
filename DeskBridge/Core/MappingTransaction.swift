@@ -23,6 +23,11 @@ public protocol MappingJournalStore {
     func remove() throws
 }
 
+public enum MappingReconcileOutcome: Equatable, Sendable {
+    case alreadyApplied
+    case applied
+}
+
 public enum MappingTransactionError: LocalizedError, Sendable {
     case alreadyActive, duplicateSource, conflictingSource, changedExternally, verificationFailed
     public var errorDescription: String? {
@@ -61,6 +66,33 @@ public struct MappingTransaction {
         guard normalized(try backend.read(device: device)) == normalized(original) else { throw MappingTransactionError.changedExternally }
         try backend.write(device: device, mappings: expected)
         guard normalized(try backend.read(device: device)) == expected else { throw MappingTransactionError.verificationFailed }
+    }
+
+    public func reconcile(device: DeviceIdentity, mappings: [KeyMapping]) throws -> MappingReconcileOutcome {
+        guard Set(mappings.map(\.source)).count == mappings.count else { throw MappingTransactionError.duplicateSource }
+        let desired = normalized(mappings)
+        if let saved = try journal.load() {
+            guard saved.device == device else { throw MappingTransactionError.alreadyActive }
+            let current = normalized(try backend.read(device: device))
+            let savedOriginal = normalized(saved.original)
+            let savedApplied = normalized(saved.applied)
+            if current == savedApplied && normalized(savedOriginal + desired) == savedApplied {
+                return .alreadyApplied
+            }
+            if current == savedOriginal {
+                try journal.remove()
+                try apply(device: device, mappings: desired)
+                return .applied
+            }
+            if current == savedApplied {
+                try restore()
+                try apply(device: device, mappings: desired)
+                return .applied
+            }
+            throw MappingTransactionError.changedExternally
+        }
+        try apply(device: device, mappings: desired)
+        return .applied
     }
 
     public func restore() throws {

@@ -89,7 +89,7 @@ struct OverviewSectionView: View {
                     Spacer()
                     DeskBridgeStatusBadge(
                         text: state.keyboardStatus,
-                        tint: state.mappingActive ? .blue : state.hasRecovery ? .orange : .secondary,
+                        tint: (state.mappingActive || state.isSingleKeyAutoApplyWaitingForDevice) ? .blue : state.hasRecovery ? .orange : .secondary,
                         theme: theme
                     )
                 }
@@ -115,6 +115,11 @@ struct OverviewSectionView: View {
                         }
                         .controlSize(.small)
                         .disabled(state.mappingBusy)
+                    } else if state.isSingleKeyAutoApplyWaitingForDevice {
+                        DeskBridgeActionButton("取消自动启用", theme: theme, role: .secondary) {
+                            state.disableRememberedSingleKeyMapping()
+                        }
+                        .controlSize(.small)
                     } else {
                         DeskBridgeActionButton("启用单键映射", theme: theme, role: .primary) {
                             state.confirmingWindowsInSettings = true

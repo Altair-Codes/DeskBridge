@@ -184,8 +184,8 @@ struct MenuPanelView: View {
                         .lineLimit(1)
                     Spacer()
                     DeskBridgeStatusBadge(
-                        text: state.mappingActive ? "Mac 布局" : state.hasRecovery ? "待恢复" : "原样",
-                        tint: state.mappingActive ? .blue : .secondary,
+                        text: state.mappingActive ? "Mac 布局" : (state.isSingleKeyAutoApplyWaitingForDevice ? "等待键盘" : (state.hasRecovery ? "待恢复" : "原样")),
+                        tint: (state.mappingActive || state.isSingleKeyAutoApplyWaitingForDevice) ? .blue : .secondary,
                         theme: theme
                     )
                 }
@@ -202,6 +202,11 @@ struct MenuPanelView: View {
                         }
                         .controlSize(.small)
                         .disabled(state.mappingBusy)
+                    } else if state.isSingleKeyAutoApplyWaitingForDevice {
+                        DeskBridgeActionButton("取消自动启用", theme: theme, role: .secondary) {
+                            state.disableRememberedSingleKeyMapping()
+                        }
+                        .controlSize(.small)
                     } else {
                         DeskBridgeActionButton("启用单键映射", theme: theme, role: .primary) {
                             confirmingWindows = true

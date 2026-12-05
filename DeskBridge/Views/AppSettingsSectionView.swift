@@ -9,6 +9,7 @@ struct AppSettingsSectionView: View {
         DeskBridgeGlassContainer(theme: theme, spacing: 14) {
             VStack(alignment: .leading, spacing: 14) {
                 themeCard(theme: theme)
+                iconVisibilityCard(theme: theme)
                 updateCard(theme: theme)
                 loginCard(theme: theme)
                 memoryPrivacyCard(theme: theme)
@@ -36,6 +37,44 @@ struct AppSettingsSectionView: View {
                 .pickerStyle(.segmented)
 
                 Text(themeHint(currentTheme: theme))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func iconVisibilityCard(theme: ResolvedTheme) -> some View {
+        DeskBridgeCard(theme: theme) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("状态栏与程序坞图标")
+                        .font(.headline)
+                    Spacer()
+                    DeskBridgeActionButton("退出 DeskBridge", theme: theme, role: .secondary) {
+                        if state.prepareForTermination() {
+                            NSApp.terminate(nil)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                Toggle(
+                    "在顶部状态栏（菜单栏）显示图标",
+                    isOn: Binding(
+                        get: { state.configuration.showMenuBarIcon },
+                        set: { state.setMenuBarIconVisible($0) }
+                    )
+                )
+
+                Toggle(
+                    "在程序坞（Dock）显示图标",
+                    isOn: Binding(
+                        get: { state.configuration.showDockIcon },
+                        set: { state.setDockIconVisible($0) }
+                    )
+                )
+
+                Text("支持仅状态栏、仅 Dock、同时显示或隐藏全部图标后台运行。开启 Dock 图标后，点击底部 Dock 图标即可打开主控台；全部隐藏后，可通过「聚焦搜索」或「应用程序」重新打开 DeskBridge 唤出主控台。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -167,7 +206,7 @@ struct AppSettingsSectionView: View {
                     .controlSize(.small)
                 }
 
-                Text("• 启动默认静默驻留菜单栏，关闭主窗口后自动释放可重建缓存。\n• 鼠标模块仅在启用时请求辅助功能权限且仅订阅滚轮事件，绝不监听键盘按键。\n• 配置保存在 ~/Library/Application Support/DeskBridge/（首次自动迁移旧 Winlay 配置）。")
+                Text("• 启动默认静默驻留，关闭主窗口后自动释放可重建缓存。\n• 单键映射使用 hidutil 无需权限；鼠标滚轮与可选组合键按需复用辅助功能权限，关闭组合键时零键盘监听。\n• 配置保存在 ~/Library/Application Support/DeskBridge/（首次自动迁移旧 Winlay 配置）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

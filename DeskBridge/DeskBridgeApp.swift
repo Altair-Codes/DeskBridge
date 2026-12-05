@@ -23,23 +23,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var suppressNextToggleUntil: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = item.button {
-            let image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "DeskBridge")
-            image?.isTemplate = true
-            button.image = image
-            button.toolTip = "DeskBridge"
-            button.target = self
-            button.action = #selector(togglePopover(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        appState.onIconVisibilityChanged = { [weak self] showMenuBar, showDock in
+            self?.applyIconVisibility(
+                showMenuBar: showMenuBar,
+                showDock: showDock,
+                preserveOpenWindow: true
+            )
         }
-        statusItem = item
+
+        let showMenuBar = appState.configuration.showMenuBarIcon
+        let showDock = appState.configuration.showDockIcon
+        applyIconVisibility(
+            showMenuBar: showMenuBar,
+            showDock: showDock,
+            preserveOpenWindow: false
+        )
+
+        if !showMenuBar && !showDock {
+            openSettingsWindow(preferredScreen: NSScreen.main)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettingsWindow(preferredScreen: NSScreen.main)
+        return true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         appState.prepareForTermination() ? .terminateNow : .terminateCancel
+    }
+
+    private func applyIconVisibility(showMenuBar: Bool, showDock: Bool, preserveOpenWindow: Bool) {
+        if showMenuBar {
+            if statusItem == nil {
+                let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                if let button = item.button {
+                    let image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "DeskBridge")
+                    image?.isTemplate = true
+                    button.image = image
+                    button.toolTip = "DeskBridge"
+                    button.target = self
+                    button.action = #selector(togglePopover(_:))
+                    button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                }
+                statusItem = item
+            }
+        } else {
+            closePopover(nil)
+            if let item = statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+                statusItem = nil
+            }
+        }
+
+        let targetPolicy: NSApplication.ActivationPolicy = showDock ? .regular : .accessory
+        let currentWindow = settingsWindow ?? NSApp.keyWindow ?? NSApp.mainWindow
+        let wasVisible = preserveOpenWindow && (currentWindow?.isVisible == true)
+
+        if NSApp.activationPolicy() != targetPolicy {
+            if !NSApp.setActivationPolicy(targetPolicy) {
+                appState.errorMessage = "无法更新程序坞图标显示状态。"
+                return
+            }
+        }
+
+        if wasVisible, let window = currentWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.async { [weak window] in
+                guard let window, !window.isVisible else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {

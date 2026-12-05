@@ -55,7 +55,7 @@ struct KeyboardSectionView: View {
                     Spacer()
                     DeskBridgeStatusBadge(
                         text: state.keyboardStatus,
-                        tint: state.mappingActive ? .blue : state.hasRecovery ? .orange : .secondary,
+                        tint: (state.mappingActive || state.isSingleKeyAutoApplyWaitingForDevice) ? .blue : state.hasRecovery ? .orange : .secondary,
                         theme: theme
                     )
                 }
@@ -97,10 +97,16 @@ struct KeyboardSectionView: View {
                         DeskBridgeActionButton("清除离线恢复记录", theme: theme, role: .primary) {
                             state.discardOfflineRecovery()
                         }
-                        DeskBridgeActionButton("尝试恢复", theme: theme, role: .secondary) {
-                            state.restoreKeyboardMapping()
+                        if state.isSingleKeyAutoApplyWaitingForDevice {
+                            DeskBridgeActionButton("取消自动启用", theme: theme, role: .secondary) {
+                                state.disableRememberedSingleKeyMapping()
+                            }
+                        } else {
+                            DeskBridgeActionButton("尝试恢复", theme: theme, role: .secondary) {
+                                state.restoreKeyboardMapping()
+                            }
+                            .disabled(state.mappingBusy)
                         }
-                        .disabled(state.mappingBusy)
                     } else if state.mappingActive || state.hasRecovery {
                         if state.hasPendingSingleKeyChanges {
                             DeskBridgeActionButton("重新应用键位", theme: theme, role: .primary) {
@@ -112,6 +118,10 @@ struct KeyboardSectionView: View {
                             state.restoreKeyboardMapping()
                         }
                         .disabled(state.mappingBusy)
+                    } else if state.isSingleKeyAutoApplyWaitingForDevice {
+                        DeskBridgeActionButton("取消自动启用", theme: theme, role: .secondary) {
+                            state.disableRememberedSingleKeyMapping()
+                        }
                     } else {
                         DeskBridgeActionButton("启用单键映射", theme: theme, role: .primary) {
                             state.confirmingWindowsInSettings = true

@@ -8,6 +8,7 @@ final class DisplayManager {
     private typealias DisplayServicesCanChangeFn = @convention(c) (CGDirectDisplayID) -> Bool
     private typealias DisplayServicesGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias DisplayServicesSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private typealias CoreDisplayInfoFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
 
     private let ddcController = DDCController()
     private let colorService = DisplayColorService()
@@ -17,11 +18,13 @@ final class DisplayManager {
     private let canChangeBrightnessFn: DisplayServicesCanChangeFn?
     private let getBrightnessFn: DisplayServicesGetBrightnessFn?
     private let setBrightnessFn: DisplayServicesSetBrightnessFn?
+    private let coreDisplayInfoFn: CoreDisplayInfoFn?
 
     private let onDisplaysChanged: @Sendable (_ topologyChanged: Bool) -> Void
     private var reconfigDebounce: DispatchWorkItem?
     private var lastOnlineDisplayIDs: Set<CGDirectDisplayID> = []
     private var appliedColorSignature: [CGDirectDisplayID: String] = [:]
+    private var suppressReconfigRefresh = false
 
     private var cachedSoftwareBrightness: [CGDirectDisplayID: Double] = [:]
     private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
@@ -45,6 +48,12 @@ final class DisplayManager {
             getBrightnessFn = nil
             setBrightnessFn = nil
         }
+        if let coreDisplayHandle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY),
+           let sym = dlsym(coreDisplayHandle, "CoreDisplay_DisplayCreateInfoDictionary") {
+            coreDisplayInfoFn = unsafeBitCast(sym, to: CoreDisplayInfoFn.self)
+        } else {
+            coreDisplayInfoFn = nil
+        }
         CGDisplayRegisterReconfigurationCallback(Self.reconfigCallback, Unmanaged.passUnretained(self).toOpaque())
 
         // 仅检查上次软重连是否因断电/强退中断，绝不自动切换任何分辨率或缩放档位
@@ -60,6 +69,7 @@ final class DisplayManager {
     }
 
     private func scheduleReconfigurationRefresh() {
+        guard !suppressReconfigRefresh else { return }
         reconfigDebounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -127,11 +137,20 @@ final class DisplayManager {
                 )
             }
 
-            // 优先从 IOMobileFramebuffer 读取 EDID 真实硬件原生像素，防止 Override 8 字节 2× 缓冲被误判为面板物理像素
+            let overrideStatus = isBuiltIn ? .notInstalled : overrideService.inspectStatus(vendorID: vendor, productID: model)
+            let overrideBackedSizes: [CustomLogicalResolution] = {
+                if case let .installedValid(resolutions) = overrideStatus {
+                    return resolutions
+                }
+                return []
+            }()
+
+            // 优先从 CoreDisplay / IOMobileFramebuffer 读取 EDID 真实硬件原生像素，防止 Override 8 字节 2× 缓冲被误判为面板物理像素
             let nativeSize = resolveNativePixels(
                 vendorID: vendor,
                 productID: model,
                 modes: cgDescriptors,
+                overrideBackedLogicalSizes: overrideBackedSizes,
                 fallbackMode: currentCGMode,
                 displayID: displayID
             )
@@ -141,9 +160,9 @@ final class DisplayManager {
             var mergedDescriptors = cgDescriptors
             mergedDescriptors.append(contentsOf: skyLightModes.map(\.descriptor))
 
-            let activeSLMode = isBuiltIn ? nil : skyLight.activeSkyLightMode(
-                for: displayID,
-                ioDisplayModeID: currentCGMode?.ioDisplayModeID
+            let activeSLMode = isBuiltIn ? nil : (
+                skyLight.currentMode(for: displayID)
+                    ?? skyLight.activeSkyLightMode(for: displayID, ioDisplayModeID: currentCGMode?.ioDisplayModeID)
             )
 
             let currentLogicalW = currentCGMode?.width ?? activeSLMode?.logicalWidth ?? CGDisplayPixelsWide(displayID)
@@ -180,7 +199,6 @@ final class DisplayManager {
                 customResolutions: pref.customHiDPIResolutions
             )
 
-            let overrideStatus = isBuiltIn ? .notInstalled : overrideService.inspectStatus(vendorID: vendor, productID: model)
             let isPhysicallyMirrored = CGDisplayIsInMirrorSet(displayID) != 0
             let arrangementRole = DisplayRoleClassifier.classify(
                 isMain: isMain,
@@ -403,12 +421,13 @@ final class DisplayManager {
     /// 保持用户当前原有分辨率（如 2560×1440）完全不变，原地开启系统原生 2× HiDPI：
     /// 1. 若当前 WindowServer / SkyLight 模式表已具备该原分辨率 2× 档位，0.2 秒直接切入（免密码、免闪烁）；
     /// 2. 否则写入 BetterDisplay 同款成对 Override 配置 -> 若双屏在线自动软重连重载 -> 自动切入原分辨率 2× HiDPI。
-    func enableInPlaceNativeHiDPI(for display: DisplayInfo) async throws -> String {
+    func enableInPlaceNativeHiDPI(for display: DisplayInfo) async throws -> HiDPIActivationOutcome {
         let targetW = display.inPlaceTargetWidth
         let targetH = display.inPlaceTargetHeight
+        let previousSnapshot = captureSnapshot(for: display.id)
 
-        // 路径 1：系统或 SkyLight 隐藏表已具备该分辨率 2× HiDPI，直接无损切入
-        if switchDisplayMode(
+        // 路径 1：系统或 SkyLight 隐藏表已具备该分辨率 2× HiDPI，直接无损切入并做 180ms 回读校验
+        if await switchDisplayModeVerified(
             displayID: display.id,
             nativeWidth: display.nativePixelWidth,
             nativeHeight: display.nativePixelHeight,
@@ -417,17 +436,43 @@ final class DisplayManager {
             hiDPI: true,
             preferredRefreshRate: display.refreshRate
         ) {
-            return "已在保持 \(targetW) × \(targetH) 原分辨率不变的情况下开启系统原生 HiDPI。"
+            let actual = readActualCurrentMode(for: display.id)
+            return HiDPIActivationOutcome(
+                displayID: display.id,
+                displayName: display.name,
+                message: "已在保持 \(targetW) × \(targetH) 原分辨率不变的情况下开启系统原生 HiDPI。",
+                requiresUserConfirmation: true,
+                appliedDescriptor: actual,
+                previousSnapshot: previousSnapshot
+            )
         }
 
-        // 路径 2：需先安装（或升级旧版不完整的）成对 Override Plist
+        // 若路径 1 未生效且意外偏移，优先确保回到安全状态
+        if let postPath1 = readActualCurrentMode(for: display.id),
+           let previousSnapshot,
+           (postPath1.logicalWidth != previousSnapshot.logicalWidth
+            || postPath1.logicalHeight != previousSnapshot.logicalHeight
+            || postPath1.isNativeHiDPI != previousSnapshot.isHiDPI) {
+            _ = await restoreSnapshot(previousSnapshot, for: display.id)
+        }
+
+        // 路径 2：需先安装、升级旧版，或将旧版多档臃肿配置刷新为当前精简版成对 Override Plist
         var resolutions = display.hiDPIEvaluation.recommendedOverrideResolutions
         let targetItem = CustomLogicalResolution(width: (targetW / 2) * 2, height: (targetH / 2) * 2)
         if !resolutions.contains(targetItem) {
             resolutions.insert(targetItem, at: 0)
         }
 
-        if !display.overrideStatus.isValidInstalled {
+        let needsInstallOrRefreshOverride: Bool = {
+            switch display.overrideStatus {
+            case .notInstalled, .needsUpgrade:
+                return true
+            case let .installedValid(existing):
+                return !existing.contains(targetItem) || Set(existing) != Set(resolutions)
+            }
+        }()
+
+        if needsInstallOrRefreshOverride {
             try await overrideService.installOverride(
                 vendorID: display.vendorID,
                 productID: display.modelID,
@@ -440,46 +485,43 @@ final class DisplayManager {
 
         // 路径 2A：存在内屏或第二块屏幕在线，直接通过 SkyLight 软重连当场加载并切入原分辨率 2× HiDPI
         if skyLight.canSoftReconnect(displayID: display.id) {
-            let restoredID = try await skyLight.softReconnect(displayID: display.id)
-            if switchDisplayMode(
-                displayID: restoredID,
-                nativeWidth: display.nativePixelWidth,
-                nativeHeight: display.nativePixelHeight,
-                logicalWidth: targetW,
-                logicalHeight: targetH,
-                hiDPI: true,
-                preferredRefreshRate: display.refreshRate
-            ) {
-                return "已自动重载显示配置，并在保持 \(targetW) × \(targetH) 原分辨率不变的情况下开启原生 HiDPI。"
-            }
-            return "原生 HiDPI 配置已加载，但当前硬件带宽未开放 \(targetW * 2) × \(targetH * 2) 帧缓冲（未改动您当前的 \(display.logicalWidth) × \(display.logicalHeight) 分辨率，可展开下方可选档位按需切换）。"
+            return try await activateAfterSoftReconnect(
+                for: display,
+                targetLogicalWidth: targetW,
+                targetLogicalHeight: targetH,
+                previousSnapshot: previousSnapshot,
+                contextPrefix: "已自动重载显示配置"
+            )
         }
 
         // 路径 2B：单屏连接（如单屏 Mac mini / 合盖模式），不自动断屏，提示重插一次视频线后点击开启
-        return "系统原生 HiDPI 配置已就绪。因当前仅连接这一台屏幕，为避免黑屏未执行软件断连——请重插一次显示器视频线（或注销重登），再点一次按钮即可在 \(targetW) × \(targetH) 原分辨率下开启 HiDPI。"
+        return HiDPIActivationOutcome(
+            displayID: display.id,
+            displayName: display.name,
+            message: "系统原生 HiDPI 配置已就绪。因当前仅连接这一台屏幕，为避免黑屏未执行软件断连——请重插一次显示器视频线（或注销重登），再点一次按钮即可在 \(targetW) × \(targetH) 原分辨率下开启 HiDPI。",
+            requiresUserConfirmation: false,
+            appliedDescriptor: readActualCurrentMode(for: display.id),
+            previousSnapshot: nil
+        )
     }
 
-    /// 对已写入 Override 但尚未重载的外接屏单独执行一次安全软重连并切入原分辨率 HiDPI
-    func softReconnectAndActivateInPlaceHiDPI(for display: DisplayInfo) async throws -> String {
+    /// 对已写入 Override 但尚未重载的外接屏单独执行一次安全软重连并切入原分辨率 HiDPI（失败自动回滚防缩小）
+    func softReconnectAndActivateInPlaceHiDPI(for display: DisplayInfo) async throws -> HiDPIActivationOutcome {
         let targetW = display.inPlaceTargetWidth
         let targetH = display.inPlaceTargetHeight
-        let restoredID = try await skyLight.softReconnect(displayID: display.id)
-        if switchDisplayMode(
-            displayID: restoredID,
-            nativeWidth: display.nativePixelWidth,
-            nativeHeight: display.nativePixelHeight,
-            logicalWidth: targetW,
-            logicalHeight: targetH,
-            hiDPI: true,
-            preferredRefreshRate: display.refreshRate
-        ) {
-            return "软重连完成，已在 \(targetW) × \(targetH) 原分辨率下开启原生 HiDPI。"
-        }
-        return "软重连完成，显示模式列表已刷新。"
+        let previousSnapshot = captureSnapshot(for: display.id)
+        return try await activateAfterSoftReconnect(
+            for: display,
+            targetLogicalWidth: targetW,
+            targetLogicalHeight: targetH,
+            previousSnapshot: previousSnapshot,
+            contextPrefix: "软重连完成"
+        )
     }
 
-    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) -> Bool {
-        return switchDisplayMode(
+    func applyHiDPIPreset(_ preset: HiDPIPreset, for display: DisplayInfo) async -> HiDPIActivationOutcome {
+        let previousSnapshot = captureSnapshot(for: display.id)
+        if await switchDisplayModeVerified(
             displayID: display.id,
             nativeWidth: display.nativePixelWidth,
             nativeHeight: display.nativePixelHeight,
@@ -487,7 +529,90 @@ final class DisplayManager {
             logicalHeight: preset.logicalHeight,
             hiDPI: true,
             preferredRefreshRate: display.refreshRate
+        ) {
+            return HiDPIActivationOutcome(
+                displayID: display.id,
+                displayName: display.name,
+                message: "已切换至 \(preset.logicalWidth) × \(preset.logicalHeight) 原生 HiDPI（渲染缓冲 \(preset.backingWidth) × \(preset.backingHeight)）。",
+                requiresUserConfirmation: true,
+                appliedDescriptor: readActualCurrentMode(for: display.id),
+                previousSnapshot: previousSnapshot
+            )
+        }
+
+        if let previousSnapshot {
+            _ = await restoreSnapshot(previousSnapshot, for: display.id)
+        }
+        return HiDPIActivationOutcome(
+            displayID: display.id,
+            displayName: display.name,
+            message: "无法切换到 \(preset.logicalWidth) × \(preset.logicalHeight) HiDPI，已自动保留原显示模式。",
+            requiresUserConfirmation: false,
+            appliedDescriptor: readActualCurrentMode(for: display.id),
+            previousSnapshot: nil
         )
+    }
+
+    /// 当外接屏意外落入 2× 后端对应的超大 1× LoDPI（如 2K 屏变成 5120×2880@1×）时，一键恢复物理原生 1× 分辨率
+    func recoverFromOversizedLoDPI(for display: DisplayInfo) async -> HiDPIActivationOutcome {
+        if await switchDisplayModeVerified(
+            displayID: display.id,
+            nativeWidth: display.nativePixelWidth,
+            nativeHeight: display.nativePixelHeight,
+            logicalWidth: display.nativePixelWidth,
+            logicalHeight: display.nativePixelHeight,
+            hiDPI: false,
+            preferredRefreshRate: display.refreshRate
+        ) {
+            return HiDPIActivationOutcome(
+                displayID: display.id,
+                displayName: display.name,
+                message: "已将桌面从超大 1× 缩放恢复为面板原生 \(display.nativePixelWidth) × \(display.nativePixelHeight)。",
+                requiresUserConfirmation: false,
+                appliedDescriptor: readActualCurrentMode(for: display.id),
+                previousSnapshot: nil
+            )
+        }
+        return HiDPIActivationOutcome(
+            displayID: display.id,
+            displayName: display.name,
+            message: "恢复原生分辨率未能通过自动校验，请在系统显示器设置中确认 \(display.nativePixelWidth) × \(display.nativePixelHeight)。",
+            requiresUserConfirmation: false,
+            appliedDescriptor: readActualCurrentMode(for: display.id),
+            previousSnapshot: nil
+        )
+    }
+
+    func restoreSnapshot(_ snapshot: DisplayModeSnapshot, for displayID: CGDirectDisplayID) async -> Bool {
+        let fallbackNativeW = max(snapshot.logicalWidth, snapshot.pixelWidth / (snapshot.isHiDPI ? 2 : 1))
+        let fallbackNativeH = max(snapshot.logicalHeight, snapshot.pixelHeight / (snapshot.isHiDPI ? 2 : 1))
+
+        if await switchDisplayModeVerified(
+            displayID: displayID,
+            nativeWidth: fallbackNativeW,
+            nativeHeight: fallbackNativeH,
+            logicalWidth: snapshot.logicalWidth,
+            logicalHeight: snapshot.logicalHeight,
+            hiDPI: snapshot.isHiDPI,
+            preferredRefreshRate: snapshot.refreshRate
+        ) {
+            return true
+        }
+
+        if let rawMode = snapshot.skyLightModeNumber,
+           skyLight.applyRawMode(displayID: displayID, modeNumber: rawMode) {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if let actual = readActualCurrentMode(for: displayID),
+               ModeSwitchVerification.matches(
+                   actual: actual,
+                   expectedLogicalWidth: snapshot.logicalWidth,
+                   expectedLogicalHeight: snapshot.logicalHeight,
+                   requireHiDPI: snapshot.isHiDPI
+               ) {
+                return true
+            }
+        }
+        return false
     }
 
     /// 关闭 HiDPI 切回原始 LoDPI（若当前就是原分辨率 2560×1440 HiDPI，则原地切回 2560×1440 1× LoDPI，桌面大小不变）
@@ -579,6 +704,247 @@ final class DisplayManager {
     }
 
     // MARK: - Private Mode & Hardware Helpers
+
+    private func activateAfterSoftReconnect(
+        for display: DisplayInfo,
+        targetLogicalWidth: Int,
+        targetLogicalHeight: Int,
+        previousSnapshot: DisplayModeSnapshot?,
+        contextPrefix: String
+    ) async throws -> HiDPIActivationOutcome {
+        suppressReconfigRefresh = true
+        defer {
+            suppressReconfigRefresh = false
+            scheduleReconfigurationRefresh()
+        }
+
+        let restoredID = try await skyLight.softReconnect(displayID: display.id)
+        let refreshedModes = copyAllModes(for: restoredID)
+        let validHzSet = extractValidPhysicalRefreshRatesHz(
+            modes: refreshedModes,
+            nativeSize: (width: display.nativePixelWidth, height: display.nativePixelHeight)
+        )
+        _ = await skyLight.waitForHiDPIMode(
+            displayID: restoredID,
+            logicalWidth: targetLogicalWidth,
+            logicalHeight: targetLogicalHeight,
+            validRefreshRatesHz: validHzSet
+        )
+
+        if await switchDisplayModeVerified(
+            displayID: restoredID,
+            nativeWidth: display.nativePixelWidth,
+            nativeHeight: display.nativePixelHeight,
+            logicalWidth: targetLogicalWidth,
+            logicalHeight: targetLogicalHeight,
+            hiDPI: true,
+            preferredRefreshRate: display.refreshRate
+        ) {
+            let actual = readActualCurrentMode(for: restoredID)
+            let rateSuffix = actual.map { $0.refreshRate > 0 ? String(format: " @ %.0fHz", $0.refreshRate.rounded()) : "" } ?? ""
+            return HiDPIActivationOutcome(
+                displayID: restoredID,
+                displayName: display.name,
+                message: "\(contextPrefix)，已在保持 \(targetLogicalWidth) × \(targetLogicalHeight)\(rateSuffix) 原分辨率不变的情况下开启原生 HiDPI。",
+                requiresUserConfirmation: true,
+                appliedDescriptor: actual,
+                previousSnapshot: previousSnapshot
+            )
+        }
+
+        // 切换未通过校验：强制回滚到先前模式或安全原生 1× 分辨率，绝不让显示器留在 5120×2880@1× 等超大缩小界面
+        var rolledBack = false
+        if let previousSnapshot {
+            rolledBack = await restoreSnapshot(previousSnapshot, for: restoredID)
+        }
+        if !rolledBack || (readActualCurrentMode(for: restoredID).map {
+            ModeSwitchVerification.isOversizedLoDPI(
+                actualLogicalWidth: $0.logicalWidth,
+                actualLogicalHeight: $0.logicalHeight,
+                nativePixelWidth: display.nativePixelWidth,
+                nativePixelHeight: display.nativePixelHeight,
+                isHiDPI: $0.isNativeHiDPI
+            )
+        } ?? false) {
+            _ = await switchDisplayModeVerified(
+                displayID: restoredID,
+                nativeWidth: display.nativePixelWidth,
+                nativeHeight: display.nativePixelHeight,
+                logicalWidth: display.nativePixelWidth,
+                logicalHeight: display.nativePixelHeight,
+                hiDPI: false,
+                preferredRefreshRate: display.refreshRate
+            )
+        }
+
+        return HiDPIActivationOutcome(
+            displayID: restoredID,
+            displayName: display.name,
+            message: "原生 HiDPI 配置已加载，但当前线缆或芯片带宽未开放 \(targetLogicalWidth * 2) × \(targetLogicalHeight * 2) HiDPI 模式，已自动回退到 \(display.nativePixelWidth) × \(display.nativePixelHeight) 防止画面缩小。",
+            requiresUserConfirmation: false,
+            appliedDescriptor: readActualCurrentMode(for: restoredID),
+            previousSnapshot: nil
+        )
+    }
+
+    func captureSnapshot(for displayID: CGDirectDisplayID) -> DisplayModeSnapshot? {
+        let cgMode = CGDisplayCopyDisplayMode(displayID)
+        let slMode = skyLight.currentMode(for: displayID)
+        guard cgMode != nil || slMode != nil else { return nil }
+
+        let logicalW = cgMode?.width ?? slMode?.logicalWidth ?? CGDisplayPixelsWide(displayID)
+        let logicalH = cgMode?.height ?? slMode?.logicalHeight ?? CGDisplayPixelsHigh(displayID)
+        let isHiDPI = (cgMode.map { $0.pixelWidth > $0.width } ?? false) || (slMode?.isHiDPI ?? false)
+        let pixelW: Int = {
+            if let cgMode, cgMode.pixelWidth > cgMode.width { return cgMode.pixelWidth }
+            if let slMode, slMode.isHiDPI { return slMode.pixelWidth }
+            return cgMode?.pixelWidth ?? logicalW
+        }()
+        let pixelH: Int = {
+            if let cgMode, cgMode.pixelHeight > cgMode.height { return cgMode.pixelHeight }
+            if let slMode, slMode.isHiDPI { return slMode.pixelHeight }
+            return cgMode?.pixelHeight ?? logicalH
+        }()
+        let rate: Double = {
+            if let cgMode, cgMode.refreshRate > 0 { return cgMode.refreshRate }
+            return slMode?.refreshRate ?? 60.0
+        }()
+
+        return DisplayModeSnapshot(
+            displayID: displayID,
+            logicalWidth: logicalW,
+            logicalHeight: logicalH,
+            pixelWidth: pixelW,
+            pixelHeight: pixelH,
+            refreshRate: rate,
+            isHiDPI: isHiDPI,
+            skyLightModeNumber: slMode?.modeNumber
+        )
+    }
+
+    private func readActualCurrentMode(for displayID: CGDirectDisplayID) -> DisplayModeDescriptor? {
+        guard let snapshot = captureSnapshot(for: displayID) else { return nil }
+        return DisplayModeDescriptor(
+            logicalWidth: snapshot.logicalWidth,
+            logicalHeight: snapshot.logicalHeight,
+            pixelWidth: snapshot.pixelWidth,
+            pixelHeight: snapshot.pixelHeight,
+            refreshRate: snapshot.refreshRate
+        )
+    }
+
+    private func switchDisplayModeVerified(
+        displayID: CGDirectDisplayID,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        hiDPI: Bool,
+        preferredRefreshRate: Double
+    ) async -> Bool {
+        let cgModes = copyAllModes(for: displayID)
+        let cgCandidates = cgModes.map { mode in
+            DisplayModeCandidate(
+                modeNumber: mode.ioDisplayModeID,
+                logicalWidth: mode.width,
+                logicalHeight: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight,
+                refreshRate: mode.refreshRate,
+                scale: mode.pixelWidth > mode.width ? 2.0 : 1.0,
+                depth: 8,
+                flags: 0
+            )
+        }
+        let validHzSet = extractValidPhysicalRefreshRatesHz(
+            modes: cgModes,
+            nativeSize: (width: nativeWidth, height: nativeHeight)
+        )
+        let rankedCG = hiDPI
+            ? DisplayModeSelector.rankedHiDPICandidates(
+                modes: cgCandidates,
+                targetLogicalWidth: logicalWidth,
+                targetLogicalHeight: logicalHeight,
+                preferredRefreshRate: preferredRefreshRate,
+                preferredDepth: 8,
+                validRefreshRatesHz: validHzSet
+            )
+            : DisplayModeSelector.rankedLoDPICandidates(
+                modes: cgCandidates,
+                targetLogicalWidth: logicalWidth,
+                targetLogicalHeight: logicalHeight,
+                preferredRefreshRate: preferredRefreshRate,
+                preferredDepth: 8,
+                validRefreshRatesHz: validHzSet
+            )
+
+        for candidate in rankedCG {
+            guard let cgMode = cgModes.first(where: {
+                $0.ioDisplayModeID == candidate.modeNumber &&
+                $0.width == candidate.logicalWidth &&
+                $0.height == candidate.logicalHeight
+            }) else { continue }
+
+            var applied = false
+            var config: CGDisplayConfigRef?
+            if CGBeginDisplayConfiguration(&config) == .success, let cfg = config {
+                CGConfigureDisplayWithDisplayMode(cfg, displayID, cgMode, nil)
+                applied = (CGCompleteDisplayConfiguration(cfg, .permanently) == .success)
+            }
+            if !applied {
+                applied = (CGDisplaySetDisplayMode(displayID, cgMode, nil) == .success)
+            }
+            if applied {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                if let actual = readActualCurrentMode(for: displayID),
+                   ModeSwitchVerification.matches(
+                       actual: actual,
+                       expectedLogicalWidth: logicalWidth,
+                       expectedLogicalHeight: logicalHeight,
+                       requireHiDPI: hiDPI
+                   ) {
+                    return true
+                }
+            }
+        }
+
+        // 公开 CoreGraphics 隐藏了该模式（最典型：1K/2K 屏原分辨率 @ 2×），通过 SkyLight 按色深与刷新率降档依次尝试并回读校验
+        let skyLightCandidates = skyLight.usableModes(for: displayID, validRefreshRatesHz: validHzSet).map(\.candidate)
+        let preferredDepth = skyLight.currentMode(for: displayID)?.depth
+        let rankedSL = hiDPI
+            ? DisplayModeSelector.rankedHiDPICandidates(
+                modes: skyLightCandidates,
+                targetLogicalWidth: logicalWidth,
+                targetLogicalHeight: logicalHeight,
+                preferredRefreshRate: preferredRefreshRate,
+                preferredDepth: preferredDepth,
+                validRefreshRatesHz: validHzSet
+            )
+            : DisplayModeSelector.rankedLoDPICandidates(
+                modes: skyLightCandidates,
+                targetLogicalWidth: logicalWidth,
+                targetLogicalHeight: logicalHeight,
+                preferredRefreshRate: preferredRefreshRate,
+                preferredDepth: preferredDepth,
+                validRefreshRatesHz: validHzSet
+            )
+
+        for candidate in rankedSL {
+            guard skyLight.applyRawMode(displayID: displayID, modeNumber: candidate.modeNumber) else { continue }
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if let actual = readActualCurrentMode(for: displayID),
+               ModeSwitchVerification.matches(
+                   actual: actual,
+                   expectedLogicalWidth: logicalWidth,
+                   expectedLogicalHeight: logicalHeight,
+                   requireHiDPI: hiDPI
+               ) {
+                return true
+            }
+        }
+
+        return false
+    }
 
     private func switchDisplayMode(
         displayID: CGDirectDisplayID,
@@ -697,42 +1063,88 @@ final class DisplayManager {
         return modes.filter { $0.isUsableForDesktopGUI() }
     }
 
-    /// 优先通过 Apple Silicon `IOMobileFramebuffer` 的 `DisplayAttributes` 读取硬件 EDID 原生像素；
-    /// 避免在写入 8 字节 `[5120, 2880]` 缓冲条目后，将 2K 显示器误判为 5K 物理屏。
+    /// 优先通过 `CoreDisplay_DisplayCreateInfoDictionary(displayID)` 与 Apple Silicon `IOMobileFramebuffer`/`AppleCLCD2`
+    /// 读取硬件 EDID 原生像素；回退推导时显式排除已注入的 Override 2× 缓冲，防止 2K 屏被误判为 5K 物理屏。
     private func resolveNativePixels(
         vendorID: UInt32,
         productID: UInt32,
         modes: [DisplayModeDescriptor],
+        overrideBackedLogicalSizes: [CustomLogicalResolution],
         fallbackMode: CGDisplayMode?,
         displayID: CGDirectDisplayID
     ) -> (width: Int, height: Int) {
+        if let coreDisplayNative = queryHardwareNativePixelsFromCoreDisplay(displayID: displayID) {
+            return coreDisplayNative
+        }
         if let hw = queryHardwareNativePixelsFromIORegistry(vendorID: vendorID, productID: productID) {
             return hw
         }
-        let oneXModes = modes.filter { $0.pixelWidth == $0.logicalWidth && $0.pixelHeight == $0.logicalHeight }
-        if let maxOneX = oneXModes.max(by: { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }) {
-            return (maxOneX.pixelWidth, maxOneX.pixelHeight)
-        }
-        if let maxMode = modes.max(by: { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }) {
-            return (maxMode.pixelWidth, maxMode.pixelHeight)
-        }
-        return (
-            fallbackMode?.pixelWidth ?? CGDisplayPixelsWide(displayID),
-            fallbackMode?.pixelHeight ?? CGDisplayPixelsHigh(displayID)
+
+        let fallbackDescriptor: DisplayModeDescriptor? = {
+            if let fallbackMode {
+                return DisplayModeDescriptor(
+                    logicalWidth: fallbackMode.width,
+                    logicalHeight: fallbackMode.height,
+                    pixelWidth: fallbackMode.pixelWidth,
+                    pixelHeight: fallbackMode.pixelHeight,
+                    refreshRate: fallbackMode.refreshRate
+                )
+            }
+            let w = CGDisplayPixelsWide(displayID)
+            let h = CGDisplayPixelsHigh(displayID)
+            guard w > 0, h > 0 else { return nil }
+            return DisplayModeDescriptor(
+                logicalWidth: w,
+                logicalHeight: h,
+                pixelWidth: w,
+                pixelHeight: h,
+                refreshRate: 60.0
+            )
+        }()
+
+        return HiDPICalculator.resolveNativePixelsFallback(
+            modes: modes,
+            overrideBackedLogicalSizes: overrideBackedLogicalSizes,
+            fallbackMode: fallbackDescriptor
         )
+    }
+
+    private func queryHardwareNativePixelsFromCoreDisplay(displayID: CGDirectDisplayID) -> (width: Int, height: Int)? {
+        guard let coreDisplayInfoFn,
+              let info = coreDisplayInfoFn(displayID)?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        for key in ["IODisplayEDIDOriginal", "IODisplayEDID"] {
+            if let edid = info[key] as? Data,
+               let native = EDIDParser.preferredNativePixels(from: edid) {
+                return native
+            }
+        }
+        return nil
     }
 
     private func queryHardwareNativePixelsFromIORegistry(vendorID: UInt32, productID: UInt32) -> (width: Int, height: Int)? {
         guard vendorID > 0, productID > 0 else { return nil }
-        if let appleSilicon = queryHardwareNativePixelsFromMobileFramebuffer(vendorID: vendorID, productID: productID) {
-            return appleSilicon
+        for serviceName in ["IOMobileFramebuffer", "AppleCLCD2"] {
+            if let appleSilicon = queryHardwareNativePixelsFromFramebufferService(
+                serviceName: serviceName,
+                vendorID: vendorID,
+                productID: productID
+            ) {
+                return appleSilicon
+            }
         }
         return queryHardwareNativePixelsFromEDID(vendorID: vendorID, productID: productID)
     }
 
-    private func queryHardwareNativePixelsFromMobileFramebuffer(vendorID: UInt32, productID: UInt32) -> (width: Int, height: Int)? {
+    private func queryHardwareNativePixelsFromFramebufferService(
+        serviceName: String,
+        vendorID: UInt32,
+        productID: UInt32
+    ) -> (width: Int, height: Int)? {
         var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebuffer"), &iterator) == KERN_SUCCESS else {
+        guard let matching = IOServiceMatching(serviceName),
+              IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
             return nil
         }
         defer { IOObjectRelease(iterator) }

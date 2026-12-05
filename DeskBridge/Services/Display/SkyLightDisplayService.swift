@@ -15,9 +15,11 @@ final class SkyLightDisplayService: @unchecked Sendable {
         let pixelHeight: Int
         let refreshRate: Double
         let scale: Float
+        let flags: UInt32
+        let depth: UInt32
 
         var isHiDPI: Bool {
-            abs(scale - 2.0) < 0.05 && pixelWidth > logicalWidth
+            abs(scale - 2.0) < 0.05 && pixelWidth >= logicalWidth * 2
         }
 
         var isLoDPI: Bool {
@@ -31,6 +33,20 @@ final class SkyLightDisplayService: @unchecked Sendable {
                 pixelWidth: pixelWidth,
                 pixelHeight: pixelHeight,
                 refreshRate: refreshRate
+            )
+        }
+
+        var candidate: DisplayModeCandidate {
+            DisplayModeCandidate(
+                modeNumber: modeNumber,
+                logicalWidth: logicalWidth,
+                logicalHeight: logicalHeight,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                refreshRate: refreshRate,
+                scale: Double(scale),
+                depth: depth,
+                flags: flags
             )
         }
     }
@@ -64,15 +80,16 @@ final class SkyLightDisplayService: @unchecked Sendable {
     private typealias ConfigureEnabledFn = @convention(c) (CGDisplayConfigRef?, UInt32, Bool) -> Int32
     private typealias DisplayListFn = @convention(c) (UInt32, UnsafeMutablePointer<UInt32>?, UnsafeMutablePointer<UInt32>?) -> Int32
     private typealias ModeCountFn = @convention(c) (UInt32, UnsafeMutablePointer<Int32>?) -> Int32
+    private typealias CurrentModeFn = @convention(c) (UInt32, UnsafeMutablePointer<Int32>?) -> Int32
     private typealias ModeDescriptionFn = @convention(c) (UInt32, Int32, UnsafeMutableRawPointer?, Int32) -> Int32
     private typealias ConfigureModeFn = @convention(c) (CGDisplayConfigRef?, UInt32, Int32) -> Int32
 
     private static let descriptionByteLength = 212
-    private static let unusableModeFlag: UInt32 = 0x4000_0000
 
     private let configureEnabledFn: ConfigureEnabledFn?
     private let displayListFn: DisplayListFn?
     private let modeCountFn: ModeCountFn?
+    private let currentModeFn: CurrentModeFn?
     private let modeDescriptionFn: ModeDescriptionFn?
     private let configureModeFn: ConfigureModeFn?
 
@@ -100,6 +117,7 @@ final class SkyLightDisplayService: @unchecked Sendable {
         configureEnabledFn = resolve(["SLSConfigureDisplayEnabled", "CGSConfigureDisplayEnabled"], as: ConfigureEnabledFn.self)
         displayListFn = resolve(["SLSGetDisplayList", "CGSGetDisplayList"], as: DisplayListFn.self)
         modeCountFn = resolve(["CGSGetNumberOfDisplayModes", "SLSGetNumberOfDisplayModes"], as: ModeCountFn.self)
+        currentModeFn = resolve(["CGSGetCurrentDisplayMode", "SLSGetCurrentDisplayMode"], as: CurrentModeFn.self)
         modeDescriptionFn = resolve(["CGSGetDisplayModeDescriptionOfLength", "SLSGetDisplayModeDescriptionOfLength"], as: ModeDescriptionFn.self)
         configureModeFn = resolve(["CGSConfigureDisplayMode", "SLSConfigureDisplayMode"], as: ConfigureModeFn.self)
     }
@@ -147,9 +165,10 @@ final class SkyLightDisplayService: @unchecked Sendable {
                 modeDescriptionFn(displayID, index, rawPtr.baseAddress, Int32(Self.descriptionByteLength))
             }
             guard status == 0, let decoded = Self.decodeMode(buffer) else { continue }
-            if !validRefreshRatesHz.isEmpty {
+            // Apple Silicon 上部分 HiDPI 模式由 WindowServer 托管时序（freq == 0），必须放行
+            if !validRefreshRatesHz.isEmpty, decoded.refreshRate > 0 {
                 let hz = Int(decoded.refreshRate.rounded())
-                let matchesValidRate = validRefreshRatesHz.contains { abs($0 - hz) <= 1 }
+                let matchesValidRate = validRefreshRatesHz.contains { abs($0 - hz) <= 2 }
                 guard matchesValidRate else { continue }
             }
             modes.append(decoded)
@@ -157,13 +176,66 @@ final class SkyLightDisplayService: @unchecked Sendable {
         return modes
     }
 
-    /// 根据当前 `CGDisplayMode.ioDisplayModeID` 查询 SkyLight 模式表，修正部分隐藏模式下 `CGDisplayMode` 未反映 2× 缩放比的情况
+    /// 通过 `CGSGetCurrentDisplayMode` / `SLSGetCurrentDisplayMode` O(1) 读取显示器当前激活的真实 SkyLight 模式
+    func currentMode(for displayID: CGDirectDisplayID) -> SkyLightMode? {
+        guard let currentModeFn, let modeDescriptionFn else { return nil }
+        var modeNumber: Int32 = -1
+        guard currentModeFn(displayID, &modeNumber) == 0, modeNumber >= 0 else { return nil }
+
+        var buffer = [UInt8](repeating: 0, count: Self.descriptionByteLength)
+        let status = buffer.withUnsafeMutableBytes { raw in
+            modeDescriptionFn(displayID, modeNumber, raw.baseAddress, Int32(Self.descriptionByteLength))
+        }
+        guard status == 0 else { return nil }
+        return Self.decodeMode(buffer)
+    }
+
+    /// 优先用 O(1) `currentMode(for:)` 获取当前真实 SkyLight 模式；若底层未提供则回退索引查找
     func activeSkyLightMode(for displayID: CGDirectDisplayID, ioDisplayModeID: Int32?) -> SkyLightMode? {
+        if let direct = currentMode(for: displayID) {
+            return direct
+        }
         guard let ioDisplayModeID else { return nil }
         return usableModes(for: displayID).first { $0.modeNumber == ioDisplayModeID }
     }
 
-    /// 精确切换到指定逻辑分辨率与 HiDPI/LoDPI 状态的 SkyLight 模式（绝不改变目标逻辑分辨率）
+    /// 使用指定的 SkyLight 模式号直接切换显示模式
+    func applyRawMode(displayID: CGDirectDisplayID, modeNumber: Int32) -> Bool {
+        guard canListAndConfigureModes, let configureModeFn else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+            return false
+        }
+        let err = configureModeFn(cfg, displayID, modeNumber)
+        guard err == 0 else {
+            CGCancelDisplayConfiguration(cfg)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+    }
+
+    /// 在 `softReconnect` 后轮询等待 WindowServer 装载完成指定逻辑分辨率的 HiDPI 模式（最长 2.5 秒）
+    func waitForHiDPIMode(
+        displayID: CGDirectDisplayID,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        validRefreshRatesHz: Set<Int>,
+        timeoutSeconds: TimeInterval = 2.5
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            let hasMatch = usableModes(for: displayID, validRefreshRatesHz: validRefreshRatesHz).contains {
+                $0.logicalWidth == logicalWidth && $0.logicalHeight == logicalHeight && $0.isHiDPI
+            }
+            if hasMatch {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
+        return false
+    }
+
+    /// 按色深与刷新率降档优先级切换至指定逻辑分辨率与 HiDPI/LoDPI 状态的 SkyLight 模式（绝不改变目标逻辑分辨率）
     func switchToMode(
         displayID: CGDirectDisplayID,
         logicalWidth: Int,
@@ -172,41 +244,39 @@ final class SkyLightDisplayService: @unchecked Sendable {
         preferredRefreshRate: Double,
         validRefreshRatesHz: Set<Int>
     ) -> Bool {
-        guard canListAndConfigureModes, let configureModeFn else { return false }
-        let candidates = usableModes(for: displayID, validRefreshRatesHz: validRefreshRatesHz).filter {
-            $0.logicalWidth == logicalWidth &&
-            $0.logicalHeight == logicalHeight &&
-            (hiDPI ? $0.isHiDPI : $0.isLoDPI)
-        }
+        guard canListAndConfigureModes else { return false }
+        let candidates = usableModes(for: displayID, validRefreshRatesHz: validRefreshRatesHz).map(\.candidate)
+        let preferredDepth = currentMode(for: displayID)?.depth
+        let ranked = hiDPI
+            ? DisplayModeSelector.rankedHiDPICandidates(
+                modes: candidates,
+                targetLogicalWidth: logicalWidth,
+                targetLogicalHeight: logicalHeight,
+                preferredRefreshRate: preferredRefreshRate,
+                preferredDepth: preferredDepth,
+                validRefreshRatesHz: validRefreshRatesHz
+            )
+            : DisplayModeSelector.rankedLoDPICandidates(
+                modes: candidates,
+                targetLogicalWidth: logicalWidth,
+                targetLogicalHeight: logicalHeight,
+                preferredRefreshRate: preferredRefreshRate,
+                preferredDepth: preferredDepth,
+                validRefreshRatesHz: validRefreshRatesHz
+            )
 
-        guard let chosen = candidates.min(by: { lhs, rhs in
-            let d0 = abs(lhs.refreshRate - preferredRefreshRate)
-            let d1 = abs(rhs.refreshRate - preferredRefreshRate)
-            if abs(d0 - d1) <= 1.2 {
-                return lhs.refreshRate > rhs.refreshRate
+        for chosen in ranked {
+            // 安全硬校验：确保目标逻辑宽高与缩放状态 100% 匹配，杜绝误切高分 LoDPI 导致鼠标与界面缩小的风险
+            guard chosen.logicalWidth == logicalWidth,
+                  chosen.logicalHeight == logicalHeight,
+                  chosen.isHiDPI == hiDPI else {
+                continue
             }
-            return d0 < d1
-        }) else {
-            return false
+            if applyRawMode(displayID: displayID, modeNumber: chosen.modeNumber) {
+                return true
+            }
         }
-
-        // 安全硬校验：确保目标逻辑宽高与缩放状态 100% 匹配，杜绝误切高分 LoDPI 导致鼠标与界面缩小的风险
-        guard chosen.logicalWidth == logicalWidth,
-              chosen.logicalHeight == logicalHeight,
-              (hiDPI ? chosen.isHiDPI : chosen.isLoDPI) else {
-            return false
-        }
-
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
-            return false
-        }
-        let err = configureModeFn(cfg, displayID, chosen.modeNumber)
-        guard err == 0 else {
-            CGCancelDisplayConfiguration(cfg)
-            return false
-        }
-        return CGCompleteDisplayConfiguration(cfg, .permanently) == .success
+        return false
     }
 
     /// 软件热插拔重连外接显示器，使新写入的 Override Plist 立即被 WindowServer 重载而无需手拔线缆或重启
@@ -274,13 +344,14 @@ final class SkyLightDisplayService: @unchecked Sendable {
             let flags = raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
             let width = Int(raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
             let height = Int(raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self))
+            let depth = raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
             let hz = Double(raw.loadUnaligned(fromByteOffset: 190, as: UInt16.self))
             let scale = raw.loadUnaligned(fromByteOffset: 208, as: Float.self)
 
-            guard (flags & unusableModeFlag) == 0,
+            guard DisplayModeSelector.isUsableModeFlags(flags),
                   width >= 640, width <= 16384,
                   height >= 480, height <= 16384,
-                  hz > 0,
+                  hz >= 0,
                   (abs(scale - 1.0) < 0.05 || abs(scale - 2.0) < 0.05) else {
                 return nil
             }
@@ -293,7 +364,9 @@ final class SkyLightDisplayService: @unchecked Sendable {
                 pixelWidth: width * factor,
                 pixelHeight: height * factor,
                 refreshRate: hz,
-                scale: scale
+                scale: scale,
+                flags: flags,
+                depth: depth
             )
         }
     }

@@ -349,7 +349,10 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var displayPreferences: [String: DisplayPreference] = [:]
     public var mouseScroll: MouseScrollPreference = MouseScrollPreference()
     public var singleKeyMappings: [SingleKeyRule] = SingleKeyRule.defaultMacLayout
+    public var singleKeyMappingEnabled: Bool = false
     public var shortcutMapping: ShortcutMappingPreference = ShortcutMappingPreference()
+    public var showMenuBarIcon: Bool = true
+    public var showDockIcon: Bool = false
     public var update: UpdatePreference = UpdatePreference()
 
     public init() {}
@@ -363,7 +366,10 @@ public struct Configuration: Codable, Equatable, Sendable {
         case displayPreferences
         case mouseScroll
         case singleKeyMappings
+        case singleKeyMappingEnabled
         case shortcutMapping
+        case showMenuBarIcon
+        case showDockIcon
         case update
     }
 
@@ -388,7 +394,10 @@ public struct Configuration: Codable, Equatable, Sendable {
         displayPreferences = try container.decodeIfPresent([String: DisplayPreference].self, forKey: .displayPreferences) ?? [:]
         mouseScroll = try container.decodeIfPresent(MouseScrollPreference.self, forKey: .mouseScroll) ?? MouseScrollPreference()
         singleKeyMappings = try container.decodeIfPresent([SingleKeyRule].self, forKey: .singleKeyMappings) ?? SingleKeyRule.defaultMacLayout
+        singleKeyMappingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singleKeyMappingEnabled) ?? false
         shortcutMapping = try container.decodeIfPresent(ShortcutMappingPreference.self, forKey: .shortcutMapping) ?? ShortcutMappingPreference()
+        showMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
+        showDockIcon = try container.decodeIfPresent(Bool.self, forKey: .showDockIcon) ?? false
         update = try container.decodeIfPresent(UpdatePreference.self, forKey: .update) ?? UpdatePreference()
     }
 }

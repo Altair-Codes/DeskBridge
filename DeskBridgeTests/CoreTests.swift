@@ -1008,4 +1008,146 @@ extension CoreTests {
         XCTAssertEqual(state.activeRemapCount, 0)
         XCTAssertLessThan(elapsed, 0.5)
     }
+
+    func testTransactionReconcileCoversFreshAlreadyAppliedResetAndRuleUpdate() throws {
+        let backend = TestBackend()
+        let journal = TestJournal()
+        let identity = DeviceIdentity(vendorID: 0x1532, productID: 0x02D5, locationID: 0x14500000)
+        let existing = KeyMapping(source: 4, destination: 5)
+        backend.mappings = [existing]
+        let tx = MappingTransaction(backend: backend, journal: journal)
+        let macMappings = KeyboardMode.windows.mappings
+
+        // 1. 无日志首次应用
+        XCTAssertEqual(try tx.reconcile(device: identity, mappings: macMappings), .applied)
+        XCTAssertEqual(backend.writes, 1)
+        XCTAssertNotNil(journal.value)
+
+        // 2. 硬件已处于目标状态 -> .alreadyApplied，零多余写入
+        XCTAssertEqual(try tx.reconcile(device: identity, mappings: macMappings), .alreadyApplied)
+        XCTAssertEqual(backend.writes, 1)
+
+        // 3. 设备拔插/重启重置回 original -> 自动清日志并重应用
+        backend.mappings = [existing]
+        XCTAssertEqual(try tx.reconcile(device: identity, mappings: macMappings), .applied)
+        XCTAssertEqual(backend.writes, 2)
+
+        // 4. 规则变更（如新增 CapsLock->Esc）-> 先恢复再重应用
+        let updatedMappings = macMappings + [KeyMapping(source: 0x39, destination: 0x29)]
+        XCTAssertEqual(try tx.reconcile(device: identity, mappings: updatedMappings), .applied)
+        XCTAssertEqual(backend.writes, 4) // restore + apply
+        XCTAssertEqual(Set(backend.mappings).count, 6)
+
+        // 5. 外部程序修改了键位 -> 抛出 .changedExternally 且不覆盖
+        backend.mappings = [KeyMapping(source: 0x3A, destination: 0x3B)]
+        XCTAssertThrowsError(try tx.reconcile(device: identity, mappings: updatedMappings)) { error in
+            XCTAssertEqual(error as? MappingTransactionError, .changedExternally)
+        }
+        XCTAssertEqual(backend.writes, 4)
+    }
+
+    func testConfigurationPersistsRememberedKeyboardAndIconVisibilityWithDefaults() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("configuration.json")
+        let store = ConfigurationStore(url: url)
+
+        var config = Configuration()
+        config.singleKeyMappingEnabled = true
+        config.showMenuBarIcon = false
+        config.showDockIcon = true
+        try store.save(config)
+
+        let loaded = try store.load()
+        XCTAssertTrue(loaded.singleKeyMappingEnabled)
+        XCTAssertFalse(loaded.showMenuBarIcon)
+        XCTAssertTrue(loaded.showDockIcon)
+        XCTAssertEqual(loaded, config)
+
+        let legacyV3JSON = """
+        {
+          "schemaVersion": 3,
+          "onboardingComplete": true
+        }
+        """
+        try Data(legacyV3JSON.utf8).write(to: url)
+        let migrated = try store.load()
+        XCTAssertFalse(migrated.singleKeyMappingEnabled)
+        XCTAssertTrue(migrated.showMenuBarIcon)
+        XCTAssertFalse(migrated.showDockIcon)
+    }
+
+    func testRecommendedOverrideResolutionsAreStreamlinedAcross1K2K3KAndUltrawide() {
+        let recs1K = HiDPICalculator.recommendedOverrideResolutions(nativePixelWidth: 1920, nativePixelHeight: 1080)
+        XCTAssertEqual(recs1K, [
+            CustomLogicalResolution(width: 1920, height: 1080),
+            CustomLogicalResolution(width: 1600, height: 900)
+        ])
+
+        let recs2K = HiDPICalculator.recommendedOverrideResolutions(nativePixelWidth: 2560, nativePixelHeight: 1440)
+        XCTAssertEqual(recs2K, [
+            CustomLogicalResolution(width: 2560, height: 1440),
+            CustomLogicalResolution(width: 2048, height: 1152),
+            CustomLogicalResolution(width: 1920, height: 1080)
+        ])
+        XCTAssertFalse(recs2K.contains(CustomLogicalResolution(width: 2528, height: 1422)))
+
+        let recs3K = HiDPICalculator.recommendedOverrideResolutions(nativePixelWidth: 3000, nativePixelHeight: 2000)
+        XCTAssertEqual(recs3K.first, CustomLogicalResolution(width: 3000, height: 2000))
+        XCTAssertLessThanOrEqual(recs3K.count, 4)
+
+        let recsUW = HiDPICalculator.recommendedOverrideResolutions(nativePixelWidth: 3440, nativePixelHeight: 1440)
+        XCTAssertEqual(recsUW.first, CustomLogicalResolution(width: 3440, height: 1440))
+        XCTAssertTrue(recsUW.contains { $0.width <= 3072 && $0.width >= 2560 })
+        XCTAssertLessThanOrEqual(recsUW.count, 4)
+    }
+
+    func testResolveNativePixelsFallbackIgnoresInjectedOverrideBacking() {
+        let injectedHiDPI = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
+        let injected5KLoDPI = DisplayModeDescriptor(logicalWidth: 5120, logicalHeight: 2880, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
+        let native2KLoDPI = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 144)
+
+        let resolved = HiDPICalculator.resolveNativePixelsFallback(
+            modes: [injected5KLoDPI, injectedHiDPI, native2KLoDPI],
+            overrideBackedLogicalSizes: [CustomLogicalResolution(width: 2560, height: 1440)],
+            fallbackMode: injected5KLoDPI
+        )
+        XCTAssertEqual(resolved.width, 2560)
+        XCTAssertEqual(resolved.height, 1440)
+    }
+
+    func testDisplayModeSelectorAcceptsAppleSiliconZeroHzMatchesSDRDepthAndStepsDown() {
+        let interlaced = DisplayModeCandidate(modeNumber: 1, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 144, scale: 2.0, depth: 8, flags: DisplayModeSelector.interlacedModeFlag)
+        let stretched = DisplayModeCandidate(modeNumber: 2, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 144, scale: 2.0, depth: 8, flags: DisplayModeSelector.stretchedModeFlag)
+        let loDPI = DisplayModeCandidate(modeNumber: 3, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 2560, pixelHeight: 1440, refreshRate: 144, scale: 1.0, depth: 8, flags: 0)
+        let zeroHzSDR = DisplayModeCandidate(modeNumber: 4, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 0, scale: 2.0, depth: 8, flags: 0)
+        let sixtyHzSDR = DisplayModeCandidate(modeNumber: 5, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60, scale: 2.0, depth: 8, flags: 0)
+        let wrongDepth120Hz = DisplayModeCandidate(modeNumber: 6, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 120, scale: 2.0, depth: 4, flags: 0)
+
+        let ranked = DisplayModeSelector.rankedHiDPICandidates(
+            modes: [interlaced, stretched, loDPI, wrongDepth120Hz, zeroHzSDR, sixtyHzSDR],
+            targetLogicalWidth: 2560,
+            targetLogicalHeight: 1440,
+            preferredRefreshRate: 144,
+            preferredDepth: 8,
+            validRefreshRatesHz: [60, 120, 144]
+        )
+
+        XCTAssertEqual(ranked.map(\.modeNumber), [5, 4, 6])
+        XCTAssertTrue(ranked.contains { $0.modeNumber == 4 && $0.refreshRate == 0 })
+    }
+
+    func testModeSwitchVerificationDetectsOversizedLoDPIAcrossResolutions() {
+        let bad2KAs5K = DisplayModeDescriptor(logicalWidth: 5120, logicalHeight: 2880, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
+        XCTAssertFalse(ModeSwitchVerification.matches(actual: bad2KAs5K, expectedLogicalWidth: 2560, expectedLogicalHeight: 1440, requireHiDPI: true))
+        XCTAssertTrue(ModeSwitchVerification.isOversizedLoDPI(actualLogicalWidth: 5120, actualLogicalHeight: 2880, nativePixelWidth: 2560, nativePixelHeight: 1440, isHiDPI: false))
+
+        XCTAssertTrue(ModeSwitchVerification.isOversizedLoDPI(actualLogicalWidth: 3840, actualLogicalHeight: 2160, nativePixelWidth: 1920, nativePixelHeight: 1080, isHiDPI: false))
+        XCTAssertTrue(ModeSwitchVerification.isOversizedLoDPI(actualLogicalWidth: 6000, actualLogicalHeight: 4000, nativePixelWidth: 3000, nativePixelHeight: 2000, isHiDPI: false))
+
+        let crisp2K = DisplayModeDescriptor(logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60)
+        XCTAssertTrue(ModeSwitchVerification.matches(actual: crisp2K, expectedLogicalWidth: 2560, expectedLogicalHeight: 1440, requireHiDPI: true))
+        XCTAssertFalse(ModeSwitchVerification.isOversizedLoDPI(actualLogicalWidth: 2560, actualLogicalHeight: 1440, nativePixelWidth: 2560, nativePixelHeight: 1440, isHiDPI: true))
+    }
 }

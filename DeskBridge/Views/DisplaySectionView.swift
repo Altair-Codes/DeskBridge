@@ -185,26 +185,56 @@ struct DisplaySectionView: View {
         let eval = display.hiDPIEvaluation
 
         VStack(alignment: .leading, spacing: 12) {
-            if display.isCurrentlyHiDPI {
+            if display.isOversizedLoDPI {
                 HStack(alignment: .center, spacing: 12) {
-                    Text("当前已在 \(display.logicalWidth) × \(display.logicalHeight) 分辨率下开启系统单管线原生 HiDPI（底层渲染缓冲 \(display.backingPixelWidth) × \(display.backingPixelHeight)），零虚拟屏、零鼠标偏移。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if display.logicalWidth != display.nativePixelWidth,
-                       let nativePreset = eval.usableNativePresets.first(where: \.isNativeResolutionMatch) {
-                        DeskBridgeActionButton("切回原分辨率 \(display.nativeSummary) HiDPI", theme: theme, role: .primary) {
-                            state.applyHiDPIPreset(nativePreset, for: display)
-                        }
-                        .controlSize(.small)
-                        .disabled(state.isApplyingDisplayAction)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("检测到屏幕意外处于超大 1× 缩放（\(display.logicalWidth) × \(display.logicalHeight)）")
+                            .font(.subheadline.weight(.semibold))
+                        Text("此模式会使桌面与鼠标严重缩小并增加 GPU/WindowServer 负载，建议立即恢复为面板原生 \(display.nativeSummary)。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    if display.canRestoreNativeLoDPI {
-                        DeskBridgeActionButton("关闭 HiDPI（恢复 1× LoDPI）", theme: theme, role: .secondary) {
-                            state.restoreNativeLoDPI(for: display)
+                    Spacer()
+                    DeskBridgeActionButton("立即恢复 \(display.nativeSummary)", theme: theme, role: .primary) {
+                        Task { await state.recoverFromOversizedLoDPI(for: display) }
+                    }
+                    .controlSize(.small)
+                    .disabled(state.isApplyingDisplayAction)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if display.isCurrentlyHiDPI {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Text("当前已在 \(display.logicalWidth) × \(display.logicalHeight) 分辨率下开启系统单管线原生 HiDPI（底层渲染缓冲 \(display.backingSummary)），零虚拟屏、零鼠标偏移。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if display.logicalWidth != display.nativePixelWidth,
+                           let nativePreset = eval.usableNativePresets.first(where: \.isNativeResolutionMatch) {
+                            DeskBridgeActionButton("切回原分辨率 \(display.nativeSummary) HiDPI", theme: theme, role: .primary) {
+                                Task { await state.applyHiDPIPreset(nativePreset, for: display) }
+                            }
+                            .controlSize(.small)
+                            .disabled(state.isApplyingDisplayAction)
                         }
-                        .controlSize(.small)
-                        .disabled(state.isApplyingDisplayAction)
+                        if display.canRestoreNativeLoDPI {
+                            DeskBridgeActionButton("关闭 HiDPI（恢复 1× LoDPI）", theme: theme, role: .secondary) {
+                                state.restoreNativeLoDPI(for: display)
+                            }
+                            .controlSize(.small)
+                            .disabled(state.isApplyingDisplayAction)
+                        }
+                    }
+
+                    if display.backingPixelWidth > display.nativePixelWidth {
+                        Text("超采样性能提示：当前正在使用 \(display.backingSummary) 渲染缓冲对 \(display.nativeSummary) 物理屏幕下采样输出。若出现轻微掉帧，可在上方将刷新率降至 60Hz/75Hz 或临时关闭 HiDPI。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             } else {
@@ -378,7 +408,7 @@ struct DisplaySectionView: View {
                     && display.logicalWidth == preset.logicalWidth
                     && display.logicalHeight == preset.logicalHeight
                 Button {
-                    state.applyHiDPIPreset(preset, for: display)
+                    Task { await state.applyHiDPIPreset(preset, for: display) }
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
