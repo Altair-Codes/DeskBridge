@@ -24,9 +24,28 @@ final class DDCController {
         }
     }
 
+    private final class RetainedI2CConnection {
+        let connect: IOI2CConnectRef
+        init(_ connect: IOI2CConnectRef) {
+            self.connect = connect
+        }
+        deinit {
+            IOI2CInterfaceClose(connect, 0)
+        }
+    }
+
     private enum ResolvedBackend {
         case appleSilicon(CFTypeRef)
         case intelI2C(RetainedIOObject)
+    }
+
+    private struct WriteSlot {
+        let displayID: CGDirectDisplayID
+        let code: UInt8
+        var latestTarget: UInt16
+        var lastSentValue: UInt16?
+        var lastSentTime: CFAbsoluteTime = 0
+        var scheduledWork: DispatchWorkItem?
     }
 
     private struct ServiceEntry {
@@ -49,13 +68,15 @@ final class DDCController {
 
     private static let ddcChipAddress: UInt32 = 0x37
     private static let ddcDataAddress: UInt32 = 0x51
+    private static let minWriteInterval: CFAbsoluteTime = 0.018
 
     private let createWithService: IOAVServiceCreateWithServiceFn?
     private let readI2C: IOAVServiceReadI2CFn?
     private let writeI2C: IOAVServiceWriteI2CFn?
-    private let ioQueue = DispatchQueue(label: "com.songh.deskbridge.ddc", qos: .utility)
+    private let ioQueue = DispatchQueue(label: "com.songh.deskbridge.ddc", qos: .userInteractive)
     private var cachedServices: [CGDirectDisplayID: ResolvedBackend] = [:]
-    private var pendingWrites: [String: DispatchWorkItem] = [:]
+    private var cachedIntelConnections: [CGDirectDisplayID: RetainedI2CConnection] = [:]
+    private var writeSlots: [String: WriteSlot] = [:]
 
     init() {
         if let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY) {
@@ -80,10 +101,11 @@ final class DDCController {
     func invalidateCache() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            for work in self.pendingWrites.values {
-                work.cancel()
+            for key in self.writeSlots.keys {
+                self.writeSlots[key]?.scheduledWork?.cancel()
             }
-            self.pendingWrites.removeAll()
+            self.writeSlots.removeAll()
+            self.cachedIntelConnections.removeAll()
             self.cachedServices.removeAll()
         }
     }
@@ -91,10 +113,10 @@ final class DDCController {
     func cancelPendingWrites() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            for work in self.pendingWrites.values {
-                work.cancel()
+            for key in self.writeSlots.keys {
+                self.writeSlots[key]?.scheduledWork?.cancel()
+                self.writeSlots[key]?.scheduledWork = nil
             }
-            self.pendingWrites.removeAll()
         }
     }
 
@@ -111,19 +133,73 @@ final class DDCController {
         }
     }
 
+    /// Leading + Trailing 合并节流调度：用于拖动期间极速单次写入，不丢包、不阻塞、不饿死。
     func writeVCPDebounced(displayID: CGDirectDisplayID, code: UInt8, value: UInt16) {
         let key = "\(displayID)-\(code)"
         ioQueue.async { [weak self] in
             guard let self else { return }
-            self.pendingWrites[key]?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                _ = self.writeVCPSync(displayID: displayID, code: code, value: value)
-                self.pendingWrites.removeValue(forKey: key)
+            var slot = self.writeSlots[key] ?? WriteSlot(displayID: displayID, code: code, latestTarget: value)
+            if slot.scheduledWork == nil, slot.lastSentValue == value {
+                return
             }
-            self.pendingWrites[key] = work
-            self.ioQueue.asyncAfter(deadline: .now() + 0.06, execute: work)
+            slot.latestTarget = value
+
+            if slot.scheduledWork != nil {
+                self.writeSlots[key] = slot
+                return
+            }
+
+            let elapsed = CFAbsoluteTimeGetCurrent() - slot.lastSentTime
+            if elapsed >= Self.minWriteInterval {
+                self.writeSlots[key] = slot
+                self.flushWriteSlot(key: key)
+                return
+            }
+
+            let delay = max(0.002, Self.minWriteInterval - elapsed)
+            let work = DispatchWorkItem { [weak self] in
+                self?.flushWriteSlot(key: key)
+            }
+            slot.scheduledWork = work
+            self.writeSlots[key] = slot
+            self.ioQueue.asyncAfter(deadline: .now() + delay, execute: work)
         }
+    }
+
+    /// 滑块松手或最终提交时调用：取消排队中旧值并补发稳固确认包，防止显示器固件在高频拖动末尾漏接最后一帧。
+    func writeVCPFinal(displayID: CGDirectDisplayID, code: UInt8, value: UInt16) {
+        let key = "\(displayID)-\(code)"
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            var slot = self.writeSlots[key] ?? WriteSlot(displayID: displayID, code: code, latestTarget: value)
+            slot.scheduledWork?.cancel()
+            slot.scheduledWork = nil
+            slot.latestTarget = value
+
+            let ok1 = self.writeVCPSync(displayID: displayID, code: code, value: value)
+            usleep(12_000)
+            let ok2 = self.writeVCPSync(displayID: displayID, code: code, value: value)
+            if ok1 || ok2 {
+                slot.lastSentValue = value
+            }
+            slot.lastSentTime = CFAbsoluteTimeGetCurrent()
+            self.writeSlots[key] = slot
+        }
+    }
+
+    private func flushWriteSlot(key: String) {
+        guard var slot = writeSlots[key] else { return }
+        slot.scheduledWork = nil
+        let target = slot.latestTarget
+        if slot.lastSentValue == target {
+            writeSlots[key] = slot
+            return
+        }
+        if writeVCPSync(displayID: slot.displayID, code: slot.code, value: target) {
+            slot.lastSentValue = target
+        }
+        slot.lastSentTime = CFAbsoluteTimeGetCurrent()
+        writeSlots[key] = slot
     }
 
     private func readVCPSync(displayID: CGDirectDisplayID, code: UInt8) -> (current: UInt16, max: UInt16)? {
@@ -134,7 +210,7 @@ final class DDCController {
         case .appleSilicon(let service):
             return readVCPAppleSilicon(service: service, code: code)
         case .intelI2C(let iface):
-            return readVCPIntelI2C(interface: iface.handle, code: code)
+            return readVCPIntelI2C(displayID: displayID, interface: iface.handle, code: code)
         }
     }
 
@@ -174,17 +250,26 @@ final class DDCController {
         return nil
     }
 
-    private func readVCPIntelI2C(interface: io_service_t, code: UInt8) -> (current: UInt16, max: UInt16)? {
+    private func intelConnection(for displayID: CGDirectDisplayID, interface: io_service_t) -> IOI2CConnectRef? {
+        if let existing = cachedIntelConnections[displayID] {
+            return existing.connect
+        }
         var connect: IOI2CConnectRef?
         guard IOI2CInterfaceOpen(interface, 0, &connect) == KERN_SUCCESS, let connect else {
             return nil
         }
-        defer { IOI2CInterfaceClose(connect, 0) }
+        cachedIntelConnections[displayID] = RetainedI2CConnection(connect)
+        return connect
+    }
 
+    private func readVCPIntelI2C(displayID: CGDirectDisplayID, interface: io_service_t, code: UInt8) -> (current: UInt16, max: UInt16)? {
         var sendBuf: [UInt8] = [0x51, 0x82, 0x01, code, 0x00]
         sendBuf[4] = checksum(chipWriteAddr: 0x6E, dataAddr: UInt8(Self.ddcDataAddress), payload: Array(sendBuf[1..<4]))
 
         for _ in 0..<3 {
+            guard let connect = intelConnection(for: displayID, interface: interface) else {
+                return nil
+            }
             var reply = [UInt8](repeating: 0, count: 12)
             var req = IOI2CRequest()
             req.commFlags = 0
@@ -206,8 +291,14 @@ final class DDCController {
             if kr == KERN_SUCCESS, req.result == KERN_SUCCESS, let parsed = parseVCPReply(reply, expectedCode: code) {
                 return parsed
             }
+            if kr != KERN_SUCCESS {
+                cachedIntelConnections.removeValue(forKey: displayID)
+            }
 
             // 部分显卡/显示器需要拆分 Simple Write 与 Simple Read 两次独立事务
+            guard let retryConnect = intelConnection(for: displayID, interface: interface) else {
+                return nil
+            }
             var writeReq = IOI2CRequest()
             writeReq.commFlags = 0
             writeReq.sendAddress = 0x6E
@@ -216,7 +307,7 @@ final class DDCController {
             writeReq.replyTransactionType = IOOptionBits(kIOI2CNoTransactionType)
             let writeKR = sendBuf.withUnsafeMutableBytes { sPtr in
                 writeReq.sendBuffer = vm_address_t(bitPattern: sPtr.baseAddress)
-                return IOI2CSendRequest(connect, 0, &writeReq)
+                return IOI2CSendRequest(retryConnect, 0, &writeReq)
             }
             if writeKR == KERN_SUCCESS, writeReq.result == KERN_SUCCESS {
                 usleep(40_000)
@@ -229,11 +320,13 @@ final class DDCController {
                 readReq.replyBytes = UInt32(reply.count)
                 let readKR = reply.withUnsafeMutableBytes { rPtr in
                     readReq.replyBuffer = vm_address_t(bitPattern: rPtr.baseAddress)
-                    return IOI2CSendRequest(connect, 0, &readReq)
+                    return IOI2CSendRequest(retryConnect, 0, &readReq)
                 }
                 if readKR == KERN_SUCCESS, readReq.result == KERN_SUCCESS, let parsed = parseVCPReply(reply, expectedCode: code) {
                     return parsed
                 }
+            } else if writeKR != KERN_SUCCESS {
+                cachedIntelConnections.removeValue(forKey: displayID)
             }
             usleep(25_000)
         }
@@ -260,7 +353,7 @@ final class DDCController {
         case .appleSilicon(let service):
             return writeVCPAppleSilicon(service: service, code: code, value: value)
         case .intelI2C(let iface):
-            return writeVCPIntelI2C(interface: iface.handle, code: code, value: value)
+            return writeVCPIntelI2C(displayID: displayID, interface: iface.handle, code: code, value: value)
         }
     }
 
@@ -271,36 +364,31 @@ final class DDCController {
         var packet: [UInt8] = [0x84, 0x03, code, hi, lo, 0x00]
         packet[5] = checksum(chipWriteAddr: 0x6E, dataAddr: UInt8(Self.ddcDataAddress), payload: Array(packet[0..<5]))
 
-        var succeeded = false
         for attempt in 0..<2 {
             let status = packet.withUnsafeMutableBytes { buf -> IOReturn in
                 guard let base = buf.baseAddress else { return kIOReturnError }
                 return writeI2C(service, Self.ddcChipAddress, Self.ddcDataAddress, base, UInt32(buf.count))
             }
             if status == kIOReturnSuccess {
-                succeeded = true
+                return true
             }
             if attempt == 0 {
-                usleep(10_000)
+                usleep(6_000)
             }
         }
-        return succeeded
+        return false
     }
 
-    private func writeVCPIntelI2C(interface: io_service_t, code: UInt8, value: UInt16) -> Bool {
-        var connect: IOI2CConnectRef?
-        guard IOI2CInterfaceOpen(interface, 0, &connect) == KERN_SUCCESS, let connect else {
-            return false
-        }
-        defer { IOI2CInterfaceClose(connect, 0) }
-
+    private func writeVCPIntelI2C(displayID: CGDirectDisplayID, interface: io_service_t, code: UInt8, value: UInt16) -> Bool {
         let hi = UInt8((value >> 8) & 0xFF)
         let lo = UInt8(value & 0xFF)
         var sendBuf: [UInt8] = [0x51, 0x84, 0x03, code, hi, lo, 0x00]
         sendBuf[6] = checksum(chipWriteAddr: 0x6E, dataAddr: UInt8(Self.ddcDataAddress), payload: Array(sendBuf[1..<6]))
 
-        var succeeded = false
         for attempt in 0..<2 {
+            guard let connect = intelConnection(for: displayID, interface: interface) else {
+                return false
+            }
             var req = IOI2CRequest()
             req.commFlags = 0
             req.sendAddress = 0x6E
@@ -313,13 +401,15 @@ final class DDCController {
                 return IOI2CSendRequest(connect, 0, &req)
             }
             if kr == KERN_SUCCESS, req.result == KERN_SUCCESS {
-                succeeded = true
+                return true
             }
+            // 若缓存的 I2C 连接失效，释放后重开重试一次
+            cachedIntelConnections.removeValue(forKey: displayID)
             if attempt == 0 {
-                usleep(10_000)
+                usleep(6_000)
             }
         }
-        return succeeded
+        return false
     }
 
     private func checksum(chipWriteAddr: UInt8, dataAddr: UInt8, payload: [UInt8]) -> UInt8 {

@@ -48,7 +48,7 @@ struct MouseSectionView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
-                    Text("自动区分外接鼠标刻度滚轮与 Mac 触控板连续手势，完全保留触控板自然滚动习惯。仅订阅滚轮事件，绝不监听键盘。")
+                    Text("自动区分外接鼠标刻度滚轮与 Mac 触控板连续手势，完全保留触控板自然滚动习惯。鼠标引擎仅订阅滚轮事件，不涉及键盘事件。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -93,22 +93,39 @@ struct DisplaySectionView: View {
                     Spacer()
                     DeskBridgeStatusBadge(
                         text: display.brightnessMode.badgeTitle,
-                        tint: display.brightnessMode == .software ? .orange : .green,
+                        tint: display.brightnessMode == .software ? .orange : (display.brightnessMode == .combined ? .teal : .green),
                         theme: theme
                     )
                 }
 
-                DebouncedDisplaySlider(
+                SmoothCapsuleSlider(
                     externalValue: display.brightness,
                     range: (display.brightnessMode == .software ? ColorTemperatureMath.minSoftwareBrightness : 0.0)...1.0,
-                    leadingIcon: "sun.min",
-                    trailingIcon: "sun.max.fill",
+                    leadingIcon: "sun.max.fill",
+                    valueWidth: 42,
                     formatText: { "\(Int(($0 * 100).rounded()))%" },
                     onPreview: { state.previewBrightness($0, for: display) },
                     onCommit: { state.setBrightness($0, for: display) }
                 )
 
-                if display.brightnessMode == .software {
+                if display.brightnessMode.supportsCombinedToggle {
+                    let combinedEnabled = state.configuration.displayPreferences[display.storageKey]?.combinedBrightnessEnabled ?? true
+                    Toggle(
+                        "组合亮度（硬件 DDC + 软件超暗平滑调光）",
+                        isOn: Binding(
+                            get: { combinedEnabled },
+                            set: { state.setCombinedBrightnessEnabled($0, for: display) }
+                        )
+                    )
+                    .font(.subheadline)
+                    Text(
+                        combinedEnabled
+                            ? "已开启 BetterDisplay 同款组合亮度：20%–100% 由高速硬件 DDC 平滑调节，0%–20% 自动无缝衔接软件 Gamma 超暗调光。"
+                            : "当前使用纯 DDC 硬件亮度直通调节（0%–100%）。"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else if display.brightnessMode == .software {
                     Text("当前外接屏未响应 DDC/CI，已自动切换为无闪烁软件 Gamma 调光。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -458,11 +475,13 @@ struct DisplaySectionView: View {
                 }
 
                 if display.supportsDDCContrast {
-                    DebouncedDisplaySlider(
+                    SmoothCapsuleSlider(
                         externalValue: display.ddcContrast,
                         range: 0.0...1.0,
                         title: "硬件对比度",
                         titleWidth: 80,
+                        leadingIcon: "circle.lefthalf.filled",
+                        valueWidth: 42,
                         formatText: { "\(Int(($0 * 100).rounded()))%" },
                         onPreview: { state.previewDDCContrast($0, for: display) },
                         onCommit: { state.setDDCContrast($0, for: display) }
@@ -528,6 +547,163 @@ struct DisplaySectionView: View {
     }
 }
 
+/// BetterDisplay 风格全宽胶囊丝滑滑块：支持任意位置点击即拖、1:1 实时跟手反馈与不丢尾包节流
+struct SmoothCapsuleSlider: View {
+    let externalValue: Double
+    let range: ClosedRange<Double>
+    var title: String? = nil
+    var titleWidth: CGFloat = 60
+    var leadingIcon: String? = nil
+    var valueWidth: CGFloat = 42
+    let formatText: (Double) -> String
+    var onPreview: ((Double) -> Void)? = nil
+    let onCommit: (Double) -> Void
+
+    @State private var localValue: Double
+    @State private var isEditing = false
+    @State private var lastPreviewTime: CFAbsoluteTime = 0
+    @State private var trailingWork: DispatchWorkItem?
+
+    private let trackHeight: CGFloat = 24
+    private let previewInterval: CFAbsoluteTime = 0.016
+
+    init(
+        externalValue: Double,
+        range: ClosedRange<Double>,
+        title: String? = nil,
+        titleWidth: CGFloat = 60,
+        leadingIcon: String? = nil,
+        valueWidth: CGFloat = 42,
+        formatText: @escaping (Double) -> String,
+        onPreview: ((Double) -> Void)? = nil,
+        onCommit: @escaping (Double) -> Void
+    ) {
+        self.externalValue = externalValue
+        self.range = range
+        self.title = title
+        self.titleWidth = titleWidth
+        self.leadingIcon = leadingIcon
+        self.valueWidth = valueWidth
+        self.formatText = formatText
+        self.onPreview = onPreview
+        self.onCommit = onCommit
+        _localValue = State(initialValue: externalValue)
+    }
+
+    private var normalizedFraction: Double {
+        let span = max(0.0001, range.upperBound - range.lowerBound)
+        return min(max((localValue - range.lowerBound) / span, 0.0), 1.0)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let title {
+                Text(title)
+                    .font(.subheadline)
+                    .frame(width: titleWidth, alignment: .leading)
+            }
+
+            GeometryReader { geo in
+                let width = max(trackHeight, geo.size.width)
+                let knobSize = trackHeight - 4
+                let travel = max(1.0, width - knobSize - 4)
+                let fillWidth = max(trackHeight, knobSize + 4 + travel * normalizedFraction)
+
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(0.09))
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+                        )
+
+                    Capsule(style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.accentColor.opacity(0.75),
+                                    Color.accentColor
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: fillWidth, height: trackHeight)
+
+                    HStack(spacing: 0) {
+                        if let leadingIcon {
+                            Image(systemName: leadingIcon)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(normalizedFraction > 0.14 ? Color.white.opacity(0.95) : Color.secondary)
+                                .frame(width: trackHeight, height: trackHeight)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    Circle()
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.18), radius: 2, x: 0, y: 1)
+                        .frame(width: knobSize, height: knobSize)
+                        .offset(x: 2 + travel * normalizedFraction)
+                }
+                .contentShape(Capsule(style: .continuous))
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { gesture in
+                            isEditing = true
+                            let fraction = min(max((gesture.location.x - (knobSize / 2 + 2)) / travel, 0.0), 1.0)
+                            let next = range.lowerBound + fraction * (range.upperBound - range.lowerBound)
+                            if abs(next - localValue) > 0.0002 {
+                                localValue = next
+                                dispatchPreview(next)
+                            }
+                        }
+                        .onEnded { gesture in
+                            trailingWork?.cancel()
+                            trailingWork = nil
+                            let fraction = min(max((gesture.location.x - (knobSize / 2 + 2)) / travel, 0.0), 1.0)
+                            let finalValue = range.lowerBound + fraction * (range.upperBound - range.lowerBound)
+                            localValue = finalValue
+                            isEditing = false
+                            onCommit(finalValue)
+                        }
+                )
+            }
+            .frame(height: trackHeight)
+
+            Text(formatText(localValue))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: valueWidth, alignment: .trailing)
+        }
+        .onChange(of: externalValue) { _, newExternal in
+            if !isEditing {
+                localValue = newExternal
+            }
+        }
+    }
+
+    private func dispatchPreview(_ value: Double) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = now - lastPreviewTime
+        if elapsed >= previewInterval {
+            trailingWork?.cancel()
+            trailingWork = nil
+            lastPreviewTime = now
+            onPreview?(value)
+            return
+        }
+        trailingWork?.cancel()
+        let delay = max(0.002, previewInterval - elapsed)
+        let work = DispatchWorkItem { [value] in
+            lastPreviewTime = CFAbsoluteTimeGetCurrent()
+            onPreview?(value)
+        }
+        trailingWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+}
+
 /// 局部状态防抖滑块：拖动期间只节流通知硬件预览，松手后才提交主状态与磁盘，避免引发整个视图高频重建
 struct DebouncedDisplaySlider: View {
     let externalValue: Double
@@ -545,6 +721,7 @@ struct DebouncedDisplaySlider: View {
     @State private var localValue: Double
     @State private var isEditing = false
     @State private var lastPreviewTime: CFAbsoluteTime = 0
+    @State private var trailingWork: DispatchWorkItem?
 
     init(
         externalValue: Double,
@@ -588,12 +765,20 @@ struct DebouncedDisplaySlider: View {
             if let step {
                 Slider(value: $localValue, in: range, step: step) { editing in
                     isEditing = editing
-                    if !editing { onCommit(localValue) }
+                    if !editing {
+                        trailingWork?.cancel()
+                        trailingWork = nil
+                        onCommit(localValue)
+                    }
                 }
             } else {
                 Slider(value: $localValue, in: range) { editing in
                     isEditing = editing
-                    if !editing { onCommit(localValue) }
+                    if !editing {
+                        trailingWork?.cancel()
+                        trailingWork = nil
+                        onCommit(localValue)
+                    }
                 }
             }
 
@@ -609,9 +794,21 @@ struct DebouncedDisplaySlider: View {
         .onChange(of: localValue) { _, newValue in
             guard isEditing else { return }
             let now = CFAbsoluteTimeGetCurrent()
-            if now - lastPreviewTime >= 0.024 {
+            let elapsed = now - lastPreviewTime
+            if elapsed >= 0.016 {
+                trailingWork?.cancel()
+                trailingWork = nil
                 lastPreviewTime = now
                 onPreview?(newValue)
+            } else {
+                trailingWork?.cancel()
+                let delay = max(0.002, 0.016 - elapsed)
+                let work = DispatchWorkItem { [newValue] in
+                    lastPreviewTime = CFAbsoluteTimeGetCurrent()
+                    onPreview?(newValue)
+                }
+                trailingWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
             }
         }
         .onChange(of: externalValue) { _, newExternal in

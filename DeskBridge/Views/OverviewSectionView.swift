@@ -99,6 +99,9 @@ struct OverviewSectionView: View {
                 Text(state.mappingReason)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Text("组合快捷键：\(state.shortcutStatusText)（\(state.shortcutEnabledRuleCount) 条已启用）")
+                    .font(.caption)
+                    .foregroundStyle(state.shortcutMappingActive ? .green : .secondary)
 
                 HStack(spacing: 8) {
                     if state.hasRecovery, !state.isRecoveryDeviceOnline {
@@ -113,7 +116,7 @@ struct OverviewSectionView: View {
                         .controlSize(.small)
                         .disabled(state.mappingBusy)
                     } else {
-                        DeskBridgeActionButton("启用 Mac 键位布局", theme: theme, role: .primary) {
+                        DeskBridgeActionButton("启用单键映射", theme: theme, role: .primary) {
                             state.confirmingWindowsInSettings = true
                         }
                         .controlSize(.small)

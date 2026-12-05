@@ -46,8 +46,11 @@ final class AppState {
     var mappingActive = false
     var mappingBusy = false
     var mappingMessage: String?
+    var appliedSingleKeyMappings: [KeyMapping] = []
     private(set) var hasRecovery = false
     private(set) var recoveryDevice: DeviceIdentity?
+    var shortcutMappingActive = false
+    var shortcutMessage: String?
     var memoryFootprintMB: Double = 0
 
     // 鼠标滚轮状态
@@ -76,6 +79,7 @@ final class AppState {
     @ObservationIgnored private var deviceManager: KeyboardDeviceManager?
     @ObservationIgnored private var displayManager: DisplayManager?
     @ObservationIgnored private let mouseController = MouseScrollController()
+    @ObservationIgnored private let shortcutController = KeyboardShortcutController()
     @ObservationIgnored private let updater = AppUpdater()
     @ObservationIgnored private var pendingSaveWorkItem: DispatchWorkItem?
     @ObservationIgnored private var loadingColorProfileDisplayIDs = Set<CGDirectDisplayID>()
@@ -127,6 +131,7 @@ final class AppState {
         refreshAll()
         recoverOnStart()
         syncMouseController()
+        syncShortcutController()
         sampleMemoryFootprint()
 
         if configuration.update.autoCheckOnLaunch {
@@ -166,6 +171,43 @@ final class AppState {
         return displays.first
     }
 
+    var isExternalKeyboardOnlineForShortcuts: Bool {
+        if configuration.selectedDevice != nil {
+            return selectedDevice != nil
+        }
+        return devices.contains { $0.matchingIdentity != nil }
+    }
+
+    var activeSingleKeyValidation: SingleKeyValidationResult {
+        SingleKeyMappingEngine.resolve(rules: configuration.singleKeyMappings)
+    }
+
+    var enabledSingleKeyRuleCount: Int {
+        configuration.singleKeyMappings.filter(\.enabled).count
+    }
+
+    var hasPendingSingleKeyChanges: Bool {
+        mappingActive && !SingleKeyMappingEngine.isMatchingApplied(
+            rules: configuration.singleKeyMappings,
+            applied: appliedSingleKeyMappings
+        )
+    }
+
+    var shortcutEnabledRuleCount: Int {
+        configuration.shortcutMapping.rules.filter(\.enabled).count
+    }
+
+    var shortcutStatusText: String {
+        let pref = configuration.shortcutMapping
+        if !pref.enabled { return "已关闭" }
+        if shortcutEnabledRuleCount == 0 { return "无启用规则" }
+        if pref.scope == .onlyWhenExternalKeyboardConnected && !isExternalKeyboardOnlineForShortcuts {
+            return "待机（外接键盘离线）"
+        }
+        if !accessibilityTrusted { return "等待授权" }
+        return shortcutMappingActive ? "运行中" : "未激活"
+    }
+
     var keyboardStatus: String {
         if errorMessage != nil { return "异常" }
         if mappingActive { return "已应用（待按键验证）" }
@@ -177,18 +219,27 @@ final class AppState {
 
     var mappingReason: String {
         if let mappingMessage { return mappingMessage }
-        if mappingActive { return "映射已写入目标设备；请验证 Alt、Win、Ctrl 和内置键盘。" }
+        if let validationError = activeSingleKeyValidation.errorMessage {
+            return validationError
+        }
+        if hasPendingSingleKeyChanges {
+            return "单键规则已修改，点击「重新应用键位」立即写入设备。"
+        }
+        if mappingActive {
+            return "已向目标设备写入 \(appliedSingleKeyMappings.count) 条单键映射；请按键验证，内置键盘不受影响。"
+        }
         guard let device = selectedDevice, let identity = device.matchingIdentity else {
             return "请选择可识别的外接键盘。"
         }
         guard identity.isCompatibleGroup(in: devices) else {
             return "设备标识不唯一，不能启用映射。"
         }
-        return "可启用 Mac 键位布局：Alt 为 Command，Win 为 Option，Ctrl 保持 Control。"
+        return "就绪：将向目标设备写入 \(enabledSingleKeyRuleCount) 条自定义单键映射（可在下方展开编辑）。"
     }
 
     var canApplyKeyboard: Bool {
         guard !mappingActive, !mappingBusy, !hasRecovery,
+              case .valid = activeSingleKeyValidation,
               let device = selectedDevice,
               let identity = device.matchingIdentity else {
             return false
@@ -265,6 +316,7 @@ final class AppState {
             }
         }
         mouseController.shutdown()
+        shortcutController.shutdown()
         displayManager?.shutdownCleanup()
         return true
     }
@@ -285,8 +337,10 @@ final class AppState {
         }
         if mappingActive && selectedDevice == nil {
             mappingActive = false
+            appliedSingleKeyMappings = []
             mappingMessage = "键盘已断开；恢复记录已保留，请重新连接后暂停映射。"
         }
+        syncShortcutController()
     }
 
     func refreshDisplays(probeDDC: Bool = false) {
@@ -322,15 +376,23 @@ final class AppState {
         configuration.selectedDevice = device.matchingIdentity
         mappingMessage = nil
         saveConfiguration()
+        syncShortcutController()
     }
 
     func applyWindowsKeyboard() {
-        guard canApplyKeyboard, let identity = selectedDevice?.matchingIdentity else { return }
+        applySingleKeyMappings()
+    }
+
+    func applySingleKeyMappings() {
+        guard canApplyKeyboard,
+              let identity = selectedDevice?.matchingIdentity,
+              case .valid(let mappings) = activeSingleKeyValidation else { return }
         mappingBusy = true
+        mappingMessage = nil
         let tx = transaction
         Task.detached(priority: .userInitiated) { [weak self] in
             let result: Result<Void, Error> = Result {
-                try tx.apply(device: identity, mappings: KeyboardMode.windows.mappings)
+                try tx.apply(device: identity, mappings: mappings)
             }
             await MainActor.run {
                 guard let self else { return }
@@ -338,9 +400,54 @@ final class AppState {
                 switch result {
                 case .success:
                     self.mappingActive = true
+                    self.appliedSingleKeyMappings = mappings
                     self.mappingMessage = nil
                 case .failure(let error):
                     self.mappingMessage = "无法启用映射：\(error.localizedDescription)"
+                }
+                self.refreshRecoveryState()
+            }
+        }
+    }
+
+    func reapplySingleKeyMappings() {
+        guard mappingActive, !mappingBusy,
+              let identity = selectedDevice?.matchingIdentity else { return }
+        guard case .valid(let mappings) = activeSingleKeyValidation else {
+            mappingMessage = activeSingleKeyValidation.errorMessage
+            return
+        }
+        mappingBusy = true
+        mappingMessage = nil
+        let tx = transaction
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try tx.restore()
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.mappingBusy = false
+                    self.mappingMessage = "无法重新应用映射（恢复旧映射失败）：\(error.localizedDescription)"
+                    self.refreshRecoveryState()
+                }
+                return
+            }
+
+            let applyResult: Result<Void, Error> = Result {
+                try tx.apply(device: identity, mappings: mappings)
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.mappingBusy = false
+                switch applyResult {
+                case .success:
+                    self.mappingActive = true
+                    self.appliedSingleKeyMappings = mappings
+                    self.mappingMessage = nil
+                case .failure(let error):
+                    self.mappingActive = false
+                    self.appliedSingleKeyMappings = []
+                    self.mappingMessage = "旧映射已恢复，但新映射写入失败：\(error.localizedDescription)"
                 }
                 self.refreshRecoveryState()
             }
@@ -361,6 +468,7 @@ final class AppState {
                 switch result {
                 case .success:
                     self.mappingActive = false
+                    self.appliedSingleKeyMappings = []
                     self.mappingMessage = nil
                 case .failure(let error):
                     self.mappingMessage = "无法恢复映射：\(error.localizedDescription)"
@@ -375,11 +483,197 @@ final class AppState {
         do {
             try journal.remove()
             mappingActive = false
+            appliedSingleKeyMappings = []
             mappingMessage = "已清除离线设备的历史恢复记录，现在可选择键盘并启用映射。"
         } catch {
             mappingMessage = "无法清除恢复记录：\(error.localizedDescription)"
         }
         refreshRecoveryState()
+    }
+
+    @discardableResult
+    func addSingleKeyRule(sourceUsage: UInt64, destinationUsage: UInt64) -> String? {
+        if sourceUsage == destinationUsage {
+            return "来源按键与目标按键不能相同。"
+        }
+        if configuration.singleKeyMappings.contains(where: { $0.sourceUsage == sourceUsage }) {
+            return "已存在来源同为「\(HIDKeyCatalog.label(for: sourceUsage))」的单键规则。"
+        }
+        configuration.singleKeyMappings.append(
+            SingleKeyRule(sourceUsage: sourceUsage, destinationUsage: destinationUsage, enabled: true)
+        )
+        mappingMessage = nil
+        saveConfiguration()
+        return nil
+    }
+
+    func toggleSingleKeyRule(id: UUID, enabled: Bool) {
+        guard let idx = configuration.singleKeyMappings.firstIndex(where: { $0.id == id }) else { return }
+        configuration.singleKeyMappings[idx].enabled = enabled
+        mappingMessage = nil
+        saveConfiguration()
+    }
+
+    func removeSingleKeyRule(id: UUID) {
+        configuration.singleKeyMappings.removeAll { $0.id == id }
+        mappingMessage = nil
+        saveConfiguration()
+    }
+
+    func applySingleKeyPreset(_ preset: SingleKeyPreset) {
+        if preset == .macLayout {
+            resetSingleKeyRulesToMacDefault()
+            return
+        }
+        let outcome = SingleKeyMappingEngine.mergePreset(preset.rules, into: configuration.singleKeyMappings)
+        configuration.singleKeyMappings = outcome.merged
+        saveConfiguration()
+        if outcome.addedCount > 0 {
+            mappingMessage = "已添加 \(outcome.addedCount) 条单键预设\(outcome.skippedCount > 0 ? "（跳过 \(outcome.skippedCount) 条冲突项）" : "")。"
+        } else {
+            mappingMessage = "所选预设的来源按键已存在于单键规则列表中。"
+        }
+    }
+
+    func resetSingleKeyRulesToMacDefault() {
+        configuration.singleKeyMappings = SingleKeyRule.defaultMacLayout
+        mappingMessage = nil
+        saveConfiguration()
+    }
+
+    // MARK: - 组合快捷键映射控制
+
+    func updateShortcutMapping(_ update: (inout ShortcutMappingPreference) -> Void) {
+        update(&configuration.shortcutMapping)
+        saveConfiguration()
+        let hasActiveRule = configuration.shortcutMapping.rules.contains {
+            $0.enabled && $0.source.isValidSource && $0.destination.isValidDestination && $0.source != $0.destination
+        }
+        if configuration.shortcutMapping.enabled && hasActiveRule && !MouseScrollController.hasAccessibilityPermission() {
+            _ = MouseScrollController.requestAccessibilityPermission()
+        }
+        refreshAccessibilityPermission()
+    }
+
+    @discardableResult
+    func addShortcutRule(name: String, source: KeyCombo, destination: KeyCombo) -> String? {
+        if let validationError = ShortcutMappingEngine.validateCandidate(
+            source: source,
+            destination: destination,
+            existingRules: configuration.shortcutMapping.rules
+        ) {
+            return validationError
+        }
+        let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ruleName = cleanedName.isEmpty ? "\(source.displayText) → \(destination.displayText)" : cleanedName
+        let rule = ShortcutRule(name: ruleName, source: source, destination: destination, enabled: true)
+        shortcutMessage = nil
+        updateShortcutMapping { pref in
+            pref.rules.append(rule)
+        }
+        return nil
+    }
+
+    @discardableResult
+    func toggleShortcutRule(id: UUID, enabled: Bool) -> String? {
+        guard let idx = configuration.shortcutMapping.rules.firstIndex(where: { $0.id == id }) else { return nil }
+        let target = configuration.shortcutMapping.rules[idx]
+        if enabled {
+            if let conflict = configuration.shortcutMapping.rules.first(where: {
+                $0.id != id && $0.enabled && $0.source == target.source
+            }) {
+                return "启用失败：与现有规则「\(conflict.name)」的来源按键冲突。"
+            }
+        }
+        shortcutMessage = nil
+        updateShortcutMapping { pref in
+            guard let i = pref.rules.firstIndex(where: { $0.id == id }) else { return }
+            pref.rules[i].enabled = enabled
+        }
+        return nil
+    }
+
+    func removeShortcutRule(id: UUID) {
+        shortcutMessage = nil
+        updateShortcutMapping { pref in
+            pref.rules.removeAll { $0.id == id }
+        }
+    }
+
+    func clearShortcutRules() {
+        shortcutMessage = nil
+        updateShortcutMapping { pref in
+            pref.rules.removeAll()
+        }
+    }
+
+    func importShortcutPresetPack(_ pack: ShortcutPresetPack) {
+        let outcome = ShortcutMappingEngine.mergePresets(pack.rules, into: configuration.shortcutMapping.rules)
+        updateShortcutMapping { pref in
+            pref.rules = outcome.merged
+        }
+        if outcome.addedCount > 0 {
+            shortcutMessage = "已导入「\(pack.shortTitle)」共 \(outcome.addedCount) 条规则\(outcome.skippedCount > 0 ? "（跳过 \(outcome.skippedCount) 条同源冲突）" : "")。"
+        } else {
+            shortcutMessage = "「\(pack.shortTitle)」中的规则均已存在，未重复导入。"
+        }
+    }
+
+    func addShortcutExcludedApp(bundleID: String) {
+        let cleaned = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        guard !configuration.shortcutMapping.excludedBundleIDs.contains(where: {
+            $0.caseInsensitiveCompare(cleaned) == .orderedSame
+        }) else {
+            return
+        }
+        updateShortcutMapping { $0.excludedBundleIDs.append(cleaned) }
+    }
+
+    func removeShortcutExcludedApp(bundleID: String) {
+        updateShortcutMapping { pref in
+            pref.excludedBundleIDs.removeAll { $0.caseInsensitiveCompare(bundleID) == .orderedSame }
+        }
+    }
+
+    func addCommonTerminalExclusionsForShortcuts() {
+        let terminals = ["com.apple.Terminal", "com.googlecode.iterm2"]
+        updateShortcutMapping { pref in
+            for bundleID in terminals where !pref.excludedBundleIDs.contains(where: { $0.caseInsensitiveCompare(bundleID) == .orderedSame }) {
+                pref.excludedBundleIDs.append(bundleID)
+            }
+        }
+    }
+
+    func setShortcutRecordingSuspended(_ suspended: Bool) {
+        shortcutController.setRecordingSuspended(suspended)
+    }
+
+    private func syncShortcutController() {
+        let pref = configuration.shortcutMapping
+        let online = isExternalKeyboardOnlineForShortcuts
+        let shouldRun = ShortcutMappingEngine.shouldRunTap(preference: pref, isExternalKeyboardOnline: online)
+        let active = shortcutController.apply(preference: pref, isExternalKeyboardOnline: online)
+        shortcutMappingActive = shouldRun && active
+
+        if pref.enabled && shortcutEnabledRuleCount == 0 {
+            shortcutMessage = "尚未启用任何组合快捷键规则；当前零键盘监听。"
+        } else if pref.enabled && pref.scope == .onlyWhenExternalKeyboardConnected && !online {
+            shortcutMessage = "所选外接键盘当前未连接，组合键监听已自动休眠（0% 占用）。"
+        } else if shouldRun && !accessibilityTrusted {
+            shortcutMessage = "请在系统设置 → 隐私与安全性 → 辅助功能中允许 DeskBridge，以启用组合快捷键映射（所有匹配仅本地执行）。"
+        } else if shouldRun && !active {
+            shortcutMessage = "无法创建组合键事件拦截，请重新授权辅助功能权限。"
+        } else if shortcutMappingActive {
+            // 保留导入预设等短期提示语仅在非错误态自动展示
+            if let existing = shortcutMessage, existing.hasPrefix("请在系统设置") || existing.hasPrefix("无法创建") || existing.hasPrefix("所选外接") || existing.hasPrefix("尚未启用") {
+                shortcutMessage = nil
+            }
+        } else {
+            if let existing = shortcutMessage, existing.hasPrefix("请在系统设置") || existing.hasPrefix("无法创建") || existing.hasPrefix("所选外接") || existing.hasPrefix("尚未启用") {
+                shortcutMessage = nil
+            }
+        }
     }
 
     private func recoverOnStart() {
@@ -416,6 +710,7 @@ final class AppState {
             accessibilityTrusted = trusted
         }
         syncMouseController()
+        syncShortcutController()
     }
 
     func requestAccessibilityPermission() {
@@ -459,7 +754,7 @@ final class AppState {
         let active = mouseController.apply(preference: configuration.mouseScroll)
         mouseScrollActive = configuration.mouseScroll.enabled && active
         if configuration.mouseScroll.enabled && !accessibilityTrusted {
-            mouseMessage = "请在系统设置 → 隐私与安全性 → 辅助功能中允许 DeskBridge，以接管外接鼠标滚轮（仅监听滚轮，不监听键盘）。"
+            mouseMessage = "请在系统设置 → 隐私与安全性 → 辅助功能中允许 DeskBridge，以接管外接鼠标滚轮（鼠标引擎仅监听滚轮事件）。"
         } else if configuration.mouseScroll.enabled && !active {
             mouseMessage = "无法创建滚轮事件拦截，请重新授权辅助功能权限。"
         } else {
@@ -476,20 +771,17 @@ final class AppState {
         }
     }
 
-    /// 拖动滑块期间实时预览亮度，不触发 `displays` 观测数组重建与磁盘写盘
+    /// 拖动滑块期间实时预览亮度，不触发 `@Observable` 状态重建与磁盘写盘
     func previewBrightness(_ value: Double, for display: DisplayInfo) {
         guard let displayManager else { return }
         let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
-        let updatedPref = displayManager.setBrightness(value, for: display, preference: currentPref)
-        if updatedPref != currentPref {
-            configuration.displayPreferences[display.storageKey] = updatedPref
-        }
+        _ = displayManager.setBrightness(value, for: display, preference: currentPref, commit: false)
     }
 
     func setBrightness(_ value: Double, for display: DisplayInfo) {
         guard let displayManager else { return }
         let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
-        let updatedPref = displayManager.setBrightness(value, for: display, preference: currentPref)
+        let updatedPref = displayManager.setBrightness(value, for: display, preference: currentPref, commit: true)
         if let idx = displays.firstIndex(where: { $0.id == display.id }),
            abs(displays[idx].brightness - value) > 0.0005 {
             displays[idx].brightness = value
@@ -500,13 +792,22 @@ final class AppState {
         }
     }
 
+    func setCombinedBrightnessEnabled(_ enabled: Bool, for display: DisplayInfo) {
+        guard let displayManager else { return }
+        let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+        let updatedPref = displayManager.setCombinedBrightnessEnabled(enabled, for: display, preference: currentPref)
+        configuration.displayPreferences[display.storageKey] = updatedPref
+        saveConfiguration()
+        refreshDisplays(probeDDC: false)
+    }
+
     /// 拖动滑块期间实时预览 DDC 硬件对比度，不触发主视图高频重建
     func previewDDCContrast(_ value: Double, for display: DisplayInfo) {
-        displayManager?.setDDCContrast(value, for: display.id)
+        displayManager?.setDDCContrast(value, for: display.id, commit: false)
     }
 
     func setDDCContrast(_ value: Double, for display: DisplayInfo) {
-        displayManager?.setDDCContrast(value, for: display.id)
+        displayManager?.setDDCContrast(value, for: display.id, commit: true)
         if let idx = displays.firstIndex(where: { $0.id == display.id }),
            abs(displays[idx].ddcContrast - value) > 0.0005 {
             displays[idx].ddcContrast = value

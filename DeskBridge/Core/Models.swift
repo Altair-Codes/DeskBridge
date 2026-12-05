@@ -137,6 +137,7 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
     public var preferredHiDPIWidth: Int?
     public var preferredHiDPIHeight: Int?
     public var customHiDPIResolutions: [CustomLogicalResolution]
+    public var combinedBrightnessEnabled: Bool
 
     public init(
         softwareBrightness: Double = 1.0,
@@ -146,7 +147,8 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         hiDPIEnabled: Bool = false,
         preferredHiDPIWidth: Int? = nil,
         preferredHiDPIHeight: Int? = nil,
-        customHiDPIResolutions: [CustomLogicalResolution] = []
+        customHiDPIResolutions: [CustomLogicalResolution] = [],
+        combinedBrightnessEnabled: Bool = true
     ) {
         self.softwareBrightness = softwareBrightness
         self.colorTemperatureKelvin = colorTemperatureKelvin
@@ -156,6 +158,7 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         self.preferredHiDPIWidth = preferredHiDPIWidth
         self.preferredHiDPIHeight = preferredHiDPIHeight
         self.customHiDPIResolutions = customHiDPIResolutions
+        self.combinedBrightnessEnabled = combinedBrightnessEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -167,6 +170,7 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         case preferredHiDPIWidth
         case preferredHiDPIHeight
         case customHiDPIResolutions
+        case combinedBrightnessEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -179,6 +183,7 @@ public struct DisplayPreference: Codable, Equatable, Sendable {
         preferredHiDPIWidth = try container.decodeIfPresent(Int.self, forKey: .preferredHiDPIWidth)
         preferredHiDPIHeight = try container.decodeIfPresent(Int.self, forKey: .preferredHiDPIHeight)
         customHiDPIResolutions = try container.decodeIfPresent([CustomLogicalResolution].self, forKey: .customHiDPIResolutions) ?? []
+        combinedBrightnessEnabled = try container.decodeIfPresent(Bool.self, forKey: .combinedBrightnessEnabled) ?? true
     }
 }
 
@@ -343,6 +348,8 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var themePreference: ThemePreference = .auto
     public var displayPreferences: [String: DisplayPreference] = [:]
     public var mouseScroll: MouseScrollPreference = MouseScrollPreference()
+    public var singleKeyMappings: [SingleKeyRule] = SingleKeyRule.defaultMacLayout
+    public var shortcutMapping: ShortcutMappingPreference = ShortcutMappingPreference()
     public var update: UpdatePreference = UpdatePreference()
 
     public init() {}
@@ -355,6 +362,8 @@ public struct Configuration: Codable, Equatable, Sendable {
         case themePreference
         case displayPreferences
         case mouseScroll
+        case singleKeyMappings
+        case shortcutMapping
         case update
     }
 
@@ -378,6 +387,8 @@ public struct Configuration: Codable, Equatable, Sendable {
         themePreference = try container.decodeIfPresent(ThemePreference.self, forKey: .themePreference) ?? .auto
         displayPreferences = try container.decodeIfPresent([String: DisplayPreference].self, forKey: .displayPreferences) ?? [:]
         mouseScroll = try container.decodeIfPresent(MouseScrollPreference.self, forKey: .mouseScroll) ?? MouseScrollPreference()
+        singleKeyMappings = try container.decodeIfPresent([SingleKeyRule].self, forKey: .singleKeyMappings) ?? SingleKeyRule.defaultMacLayout
+        shortcutMapping = try container.decodeIfPresent(ShortcutMappingPreference.self, forKey: .shortcutMapping) ?? ShortcutMappingPreference()
         update = try container.decodeIfPresent(UpdatePreference.self, forKey: .update) ?? UpdatePreference()
     }
 }

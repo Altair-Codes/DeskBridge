@@ -37,11 +37,11 @@ struct MenuPanelView: View {
         }
         .onAppear { state.setMenuPopoverOpen(true) }
         .onDisappear { state.setMenuPopoverOpen(false) }
-        .alert("启用 Mac 键位布局？", isPresented: $confirmingWindows) {
+        .alert("启用外接键盘单键映射？", isPresented: $confirmingWindows) {
             Button("取消", role: .cancel) {}
-            Button("启用") { state.applyWindowsKeyboard() }
+            Button("启用") { state.applySingleKeyMappings() }
         } message: {
-            Text("物理 Alt 将变为 Command，物理 Win 将变为 Option，Ctrl 保持 Control。可随时暂停并恢复。")
+            Text("将向外接键盘写入 \(state.enabledSingleKeyRuleCount) 条自定义单键映射，内置键盘保持原样，可随时暂停并恢复。")
         }
     }
 
@@ -98,17 +98,17 @@ struct MenuPanelView: View {
                     .fixedSize()
                     DeskBridgeStatusBadge(
                         text: display.brightnessMode.badgeTitle,
-                        tint: display.brightnessMode == .software ? .orange : .green,
+                        tint: display.brightnessMode == .software ? .orange : (display.brightnessMode == .combined ? .teal : .green),
                         theme: theme
                     )
                     .fixedSize()
                 }
 
-                DebouncedDisplaySlider(
+                SmoothCapsuleSlider(
                     externalValue: display.brightness,
                     range: (display.brightnessMode == .software ? ColorTemperatureMath.minSoftwareBrightness : 0.0)...1.0,
                     leadingIcon: "sun.max.fill",
-                    valueWidth: 36,
+                    valueWidth: 38,
                     formatText: { "\(Int(($0 * 100).rounded()))%" },
                     onPreview: { state.previewBrightness($0, for: display) },
                     onCommit: { state.setBrightness($0, for: display) }
@@ -203,7 +203,7 @@ struct MenuPanelView: View {
                         .controlSize(.small)
                         .disabled(state.mappingBusy)
                     } else {
-                        DeskBridgeActionButton("启用 Mac 键位布局", theme: theme, role: .primary) {
+                        DeskBridgeActionButton("启用单键映射", theme: theme, role: .primary) {
                             confirmingWindows = true
                         }
                         .controlSize(.small)

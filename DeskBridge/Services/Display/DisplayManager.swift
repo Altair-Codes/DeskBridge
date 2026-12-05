@@ -240,8 +240,11 @@ final class DisplayManager {
             )
             displays.append(info)
 
-            let needsSoftwareLUT = (brightnessMode == .software && brightnessValue < 0.995) || pref.colorAdjustEnabled
-            let swBrightness = (brightnessMode == .software) ? brightnessValue : 1.0
+            let swBrightness = effectiveSoftwareBrightness(
+                mode: brightnessMode,
+                displayBrightness: brightnessValue
+            )
+            let needsSoftwareLUT = swBrightness < 0.995 || pref.colorAdjustEnabled
             let signature = makeColorSignature(
                 needsSoftwareLUT: needsSoftwareLUT,
                 softwareBrightness: swBrightness,
@@ -275,48 +278,114 @@ final class DisplayManager {
         }
     }
 
-    func setBrightness(_ value: Double, for display: DisplayInfo, preference: DisplayPreference) -> DisplayPreference {
-        let clamped = min(max(value, display.brightnessMode == .software ? ColorTemperatureMath.minSoftwareBrightness : 0.0), 1.0)
+    func setBrightness(_ value: Double, for display: DisplayInfo, preference: DisplayPreference, commit: Bool = true) -> DisplayPreference {
+        let minAllowed = display.brightnessMode == .software ? ColorTemperatureMath.minSoftwareBrightness : 0.0
+        let clamped = min(max(value, minAllowed), 1.0)
         var updated = preference
         switch display.brightnessMode {
         case .native:
             if let setBrightnessFn {
                 _ = setBrightnessFn(display.id, Float(clamped))
             }
+        case .combined:
+            let decomposed = CombinedBrightnessMath.decompose(clamped)
+            ddcBrightnessCache[display.id] = decomposed.hardwareRatio
+            let ddcVal = UInt16((decomposed.hardwareRatio * 100.0).rounded())
+            if commit {
+                ddcController.writeVCPFinal(displayID: display.id, code: DDCController.vcpBrightness, value: ddcVal)
+            } else {
+                ddcController.writeVCPDebounced(displayID: display.id, code: DDCController.vcpBrightness, value: ddcVal)
+            }
+
+            let swBrightness = decomposed.softwareBrightness
+            cachedSoftwareBrightness[display.id] = swBrightness
+            updated.softwareBrightness = swBrightness
+            applySoftwareBrightnessLUT(
+                displayID: display.id,
+                softwareBrightness: swBrightness,
+                preference: updated
+            )
         case .ddc:
             ddcBrightnessCache[display.id] = clamped
             let ddcVal = UInt16((clamped * 100.0).rounded())
-            ddcController.writeVCPDebounced(displayID: display.id, code: DDCController.vcpBrightness, value: ddcVal)
+            if commit {
+                ddcController.writeVCPFinal(displayID: display.id, code: DDCController.vcpBrightness, value: ddcVal)
+            } else {
+                ddcController.writeVCPDebounced(displayID: display.id, code: DDCController.vcpBrightness, value: ddcVal)
+            }
         case .software:
             cachedSoftwareBrightness[display.id] = clamped
             updated.softwareBrightness = clamped
-            let needsLUT = clamped < 0.995 || updated.colorAdjustEnabled
-            let signature = makeColorSignature(
-                needsSoftwareLUT: needsLUT,
-                softwareBrightness: clamped,
-                preference: updated
-            )
-            if needsLUT {
-                appliedColorSignature[display.id] = signature
-            } else {
-                appliedColorSignature.removeValue(forKey: display.id)
-            }
-            colorService.applySoftwareAdjustments(
+            applySoftwareBrightnessLUT(
                 displayID: display.id,
                 softwareBrightness: clamped,
-                colorAdjustEnabled: updated.colorAdjustEnabled,
-                kelvin: updated.colorTemperatureKelvin,
-                gamma: updated.gammaAdjust
+                preference: updated
             )
         }
         return updated
     }
 
-    func setDDCContrast(_ value: Double, for displayID: CGDirectDisplayID) {
+    func setCombinedBrightnessEnabled(_ enabled: Bool, for display: DisplayInfo, preference: DisplayPreference) -> DisplayPreference {
+        var updated = preference
+        updated.combinedBrightnessEnabled = enabled
+        updated.softwareBrightness = 1.0
+        cachedSoftwareBrightness[display.id] = 1.0
+        if !enabled {
+            applySoftwareBrightnessLUT(
+                displayID: display.id,
+                softwareBrightness: 1.0,
+                preference: updated
+            )
+        }
+        return updated
+    }
+
+    private func applySoftwareBrightnessLUT(
+        displayID: CGDirectDisplayID,
+        softwareBrightness: Double,
+        preference: DisplayPreference
+    ) {
+        let needsLUT = softwareBrightness < 0.995 || preference.colorAdjustEnabled
+        let signature = makeColorSignature(
+            needsSoftwareLUT: needsLUT,
+            softwareBrightness: softwareBrightness,
+            preference: preference
+        )
+        if needsLUT {
+            guard appliedColorSignature[displayID] != signature else { return }
+            appliedColorSignature[displayID] = signature
+        } else {
+            guard appliedColorSignature.removeValue(forKey: displayID) != nil else { return }
+        }
+        colorService.applySoftwareAdjustments(
+            displayID: displayID,
+            softwareBrightness: softwareBrightness,
+            colorAdjustEnabled: preference.colorAdjustEnabled,
+            kelvin: preference.colorTemperatureKelvin,
+            gamma: preference.gammaAdjust
+        )
+    }
+
+    private func effectiveSoftwareBrightness(mode: BrightnessControlMode, displayBrightness: Double) -> Double {
+        switch mode {
+        case .native, .ddc:
+            return 1.0
+        case .combined:
+            return CombinedBrightnessMath.decompose(displayBrightness).softwareBrightness
+        case .software:
+            return min(max(displayBrightness, ColorTemperatureMath.minSoftwareBrightness), 1.0)
+        }
+    }
+
+    func setDDCContrast(_ value: Double, for displayID: CGDirectDisplayID, commit: Bool = true) {
         let clamped = min(max(value, 0.0), 1.0)
         ddcContrastCache[displayID] = (true, clamped)
         let ddcVal = UInt16((clamped * 100.0).rounded())
-        ddcController.writeVCPDebounced(displayID: displayID, code: DDCController.vcpContrast, value: ddcVal)
+        if commit {
+            ddcController.writeVCPFinal(displayID: displayID, code: DDCController.vcpContrast, value: ddcVal)
+        } else {
+            ddcController.writeVCPDebounced(displayID: displayID, code: DDCController.vcpContrast, value: ddcVal)
+        }
     }
 
     func setRefreshRate(_ rate: Double, for display: DisplayInfo) -> Bool {
@@ -466,8 +535,8 @@ final class DisplayManager {
     }
 
     func applyColorAdjustment(for display: DisplayInfo, preference: DisplayPreference) {
-        let swBrightness = display.brightnessMode == .software ? display.brightness : 1.0
-        let needsLUT = (display.brightnessMode == .software && swBrightness < 0.995) || preference.colorAdjustEnabled
+        let swBrightness = effectiveSoftwareBrightness(mode: display.brightnessMode, displayBrightness: display.brightness)
+        let needsLUT = swBrightness < 0.995 || preference.colorAdjustEnabled
         let signature = makeColorSignature(
             needsSoftwareLUT: needsLUT,
             softwareBrightness: swBrightness,
@@ -491,7 +560,7 @@ final class DisplayManager {
     func resetColor(for display: DisplayInfo) {
         _ = colorService.resetProfileToFactory(for: display.id)
         appliedColorSignature.removeValue(forKey: display.id)
-        let swBrightness = display.brightnessMode == .software ? display.brightness : 1.0
+        let swBrightness = effectiveSoftwareBrightness(mode: display.brightnessMode, displayBrightness: display.brightness)
         colorService.applySoftwareAdjustments(
             displayID: display.id,
             softwareBrightness: swBrightness,
@@ -603,7 +672,17 @@ final class DisplayManager {
         }
 
         if ddcSupportCache[displayID] == true {
-            return (.ddc, ddcBrightnessCache[displayID] ?? 0.75)
+            let hw = ddcBrightnessCache[displayID] ?? 0.75
+            if preference.combinedBrightnessEnabled {
+                let sw: Double
+                if hw <= 0.005 {
+                    sw = cachedSoftwareBrightness[displayID] ?? min(max(preference.softwareBrightness, CombinedBrightnessMath.minSoftwareBrightness), 1.0)
+                } else {
+                    sw = 1.0
+                }
+                return (.combined, CombinedBrightnessMath.combine(hardwareRatio: hw, softwareBrightness: sw))
+            }
+            return (.ddc, hw)
         }
 
         let sw = cachedSoftwareBrightness[displayID] ?? preference.softwareBrightness

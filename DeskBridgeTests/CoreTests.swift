@@ -791,4 +791,221 @@ extension CoreTests {
         badHeader[0] = 0x01
         XCTAssertNil(EDIDParser.preferredNativePixels(from: badHeader))
     }
+
+    func testCombinedBrightnessMathDecomposeCombineAndLegacyPreferenceDefault() throws {
+        // 0% -> 硬件 0, 软件 0.18
+        let zero = CombinedBrightnessMath.decompose(0.0)
+        XCTAssertEqual(zero.hardwareRatio, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(zero.softwareBrightness, CombinedBrightnessMath.minSoftwareBrightness, accuracy: 0.0001)
+
+        // 分界点 20% -> 硬件 0, 软件 1.0
+        let split = CombinedBrightnessMath.decompose(CombinedBrightnessMath.softwareCutoff)
+        XCTAssertEqual(split.hardwareRatio, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(split.softwareBrightness, 1.0, accuracy: 0.0001)
+
+        // 100% -> 硬件 1.0, 软件 1.0
+        let full = CombinedBrightnessMath.decompose(1.0)
+        XCTAssertEqual(full.hardwareRatio, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(full.softwareBrightness, 1.0, accuracy: 0.0001)
+
+        // 全程可逆往返 + 单调递增
+        var prevHW = -1.0
+        var prevSW = -1.0
+        for step in 0...100 {
+            let v = Double(step) / 100.0
+            let dec = CombinedBrightnessMath.decompose(v)
+            XCTAssertGreaterThanOrEqual(dec.hardwareRatio, prevHW - 1e-9)
+            XCTAssertGreaterThanOrEqual(dec.softwareBrightness, prevSW - 1e-9)
+            prevHW = dec.hardwareRatio
+            prevSW = dec.softwareBrightness
+            let roundTrip = CombinedBrightnessMath.combine(hardwareRatio: dec.hardwareRatio, softwareBrightness: dec.softwareBrightness)
+            XCTAssertEqual(roundTrip, v, accuracy: 0.0005)
+        }
+
+        // 缺少 combinedBrightnessEnabled 字段的旧 DisplayPreference 默认开启组合亮度
+        let legacyPrefData = Data("{\"softwareBrightness\":0.9}".utf8)
+        let decodedPref = try JSONDecoder().decode(DisplayPreference.self, from: legacyPrefData)
+        XCTAssertTrue(decodedPref.combinedBrightnessEnabled)
+        XCTAssertEqual(decodedPref.softwareBrightness, 0.9, accuracy: 0.0001)
+    }
+}
+
+// MARK: - 自定义单键映射与组合快捷键映射
+extension CoreTests {
+    func testSingleKeyMappingResolutionConflictsAndAppliedDiff() {
+        // 默认 Mac 布局与 KeyboardMode.windows.mappings 一致
+        guard case .valid(let defaultMappings) = SingleKeyMappingEngine.resolve(rules: SingleKeyRule.defaultMacLayout) else {
+            return XCTFail("Expected defaultMacLayout to resolve validly")
+        }
+        let expectedWindows = KeyboardMode.windows.mappings.sorted { $0.source < $1.source }
+        XCTAssertEqual(defaultMappings, expectedWindows)
+        XCTAssertTrue(SingleKeyMappingEngine.isMatchingApplied(rules: SingleKeyRule.defaultMacLayout, applied: expectedWindows))
+
+        // 禁用跳过 + 自定义 CapsLock -> Esc 生效 + 差异检测
+        var edited = SingleKeyRule.defaultMacLayout
+        edited.append(SingleKeyRule(sourceUsage: 0x39, destinationUsage: 0x29, enabled: true))
+        edited.append(SingleKeyRule(sourceUsage: 0x65, destinationUsage: 0xE7, enabled: false))
+        guard case .valid(let customMappings) = SingleKeyMappingEngine.resolve(rules: edited) else {
+            return XCTFail("Expected custom single-key rules to resolve")
+        }
+        XCTAssertEqual(customMappings.count, 5)
+        XCTAssertFalse(SingleKeyMappingEngine.isMatchingApplied(rules: edited, applied: expectedWindows))
+        XCTAssertTrue(SingleKeyMappingEngine.isMatchingApplied(rules: edited, applied: customMappings))
+
+        // 重复源冲突与自映射拦截
+        let dupRules = [
+            SingleKeyRule(sourceUsage: 0x39, destinationUsage: 0x29, enabled: true),
+            SingleKeyRule(sourceUsage: 0x39, destinationUsage: 0xE0, enabled: true)
+        ]
+        XCTAssertEqual(SingleKeyMappingEngine.resolve(rules: dupRules), .duplicateSource(0x39))
+
+        let selfRules = [SingleKeyRule(sourceUsage: 0x39, destinationUsage: 0x39, enabled: true)]
+        XCTAssertEqual(SingleKeyMappingEngine.resolve(rules: selfRules), .selfMapping(0x39))
+        XCTAssertEqual(SingleKeyMappingEngine.resolve(rules: []), .empty)
+
+        // 预设合并去重
+        let mergeOutcome = SingleKeyMappingEngine.mergePreset(
+            SingleKeyPreset.swapCapsAndLeftControl.rules,
+            into: [SingleKeyRule(sourceUsage: 0x39, destinationUsage: 0x29)]
+        )
+        XCTAssertEqual(mergeOutcome.addedCount, 1)
+        XCTAssertEqual(mergeOutcome.skippedCount, 1)
+        XCTAssertEqual(mergeOutcome.merged.count, 2)
+    }
+
+    func testShortcutMappingEngineMatchingScopeExclusionsAndKeyUpPairing() {
+        let ctrlC = KeyCombo(keyCode: 0x08, modifiers: .control)
+        let cmdC = KeyCombo(keyCode: 0x08, modifiers: .command)
+        let home = KeyCombo(keyCode: 0x73)
+        let cmdLeft = KeyCombo(keyCode: 0x7B, modifiers: .command)
+        let optH = KeyCombo(keyCode: 0x04, modifiers: .option)
+        let leftArrow = KeyCombo(keyCode: 0x7B)
+
+        let rules = [
+            ShortcutRule(name: "复制", source: ctrlC, destination: cmdC),
+            ShortcutRule(name: "行首", source: home, destination: cmdLeft),
+            ShortcutRule(name: "Vim 左", source: optH, destination: leftArrow)
+        ]
+        var pref = ShortcutMappingPreference(
+            enabled: false,
+            scope: .onlyWhenExternalKeyboardConnected,
+            rules: rules,
+            excludedBundleIDs: ["com.apple.Terminal"]
+        )
+
+        // 总开关关闭时不应启动 Tap
+        XCTAssertFalse(ShortcutMappingEngine.shouldRunTap(preference: pref, isExternalKeyboardOnline: true))
+
+        // 仅外接键盘在线时：离线不启动、在线启动
+        pref.enabled = true
+        XCTAssertFalse(ShortcutMappingEngine.shouldRunTap(preference: pref, isExternalKeyboardOnline: false))
+        XCTAssertTrue(ShortcutMappingEngine.shouldRunTap(preference: pref, isExternalKeyboardOnline: true))
+
+        // 全局模式即使无外接键盘也启动
+        pref.scope = .always
+        XCTAssertTrue(ShortcutMappingEngine.shouldRunTap(preference: pref, isExternalKeyboardOnline: false))
+
+        var state = ShortcutRemapState()
+
+        // 精确修饰键匹配：⌃⇧C 不匹配 ⌃C
+        let ctrlShiftC = ShortcutKeyInput(keyCode: 0x08, modifiers: [.control, .shift], isKeyDown: true, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(state.process(input: ctrlShiftC, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false), .passthrough)
+
+        // 录制暂停与例外应用（大小写无关）均放行
+        let ctrlCDown = ShortcutKeyInput(keyCode: 0x08, modifiers: .control, isKeyDown: true, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(state.process(input: ctrlCDown, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: true), .passthrough)
+        let terminalDown = ShortcutKeyInput(keyCode: 0x08, modifiers: .control, isKeyDown: true, frontmostBundleID: "com.apple.terminal")
+        XCTAssertEqual(state.process(input: terminalDown, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false), .passthrough)
+
+        // Home -> ⌘← 与 ⌥H -> ← 命中，且修饰键先松开后的 keyUp 仍配对释放，绝不卡键
+        let homeDown = ShortcutKeyInput(keyCode: 0x73, modifiers: [], isKeyDown: true, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(state.process(input: homeDown, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false), .remap(destination: cmdLeft))
+
+        let optHDown = ShortcutKeyInput(keyCode: 0x04, modifiers: .option, isKeyDown: true, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(state.process(input: optHDown, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false), .remap(destination: leftArrow))
+        XCTAssertEqual(state.activeRemapCount, 2)
+
+        // 用户先松开 Option 键，再松开 H 键（此时 modifiers 为空），仍必须返回 .remap(leftArrow)
+        let hUpWithoutOpt = ShortcutKeyInput(keyCode: 0x04, modifiers: [], isKeyDown: false, frontmostBundleID: "com.apple.Terminal")
+        XCTAssertEqual(state.process(input: hUpWithoutOpt, preference: pref, isExternalKeyboardOnline: false, isRecordingSuspended: false), .remap(destination: leftArrow))
+        let homeUp = ShortcutKeyInput(keyCode: 0x73, modifiers: [], isKeyDown: false, frontmostBundleID: "com.apple.Safari")
+        XCTAssertEqual(state.process(input: homeUp, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false), .remap(destination: cmdLeft))
+        XCTAssertEqual(state.activeRemapCount, 0)
+
+        // 候选规则校验：拦截裸字母、自映射、重复源
+        XCTAssertNotNil(ShortcutMappingEngine.validateCandidate(source: KeyCombo(keyCode: 0x08), destination: cmdC, existingRules: rules))
+        XCTAssertNotNil(ShortcutMappingEngine.validateCandidate(source: cmdC, destination: cmdC, existingRules: rules))
+        XCTAssertNotNil(ShortcutMappingEngine.validateCandidate(source: ctrlC, destination: KeyCombo(keyCode: 0x09, modifiers: .command), existingRules: rules))
+        XCTAssertNil(ShortcutMappingEngine.validateCandidate(source: KeyCombo(keyCode: 0x09, modifiers: .control), destination: KeyCombo(keyCode: 0x09, modifiers: .command), existingRules: rules))
+
+        // 预设包合并去重
+        let presetOutcome = ShortcutMappingEngine.mergePresets(ShortcutPresetPack.windowsEditing.rules, into: rules)
+        XCTAssertEqual(presetOutcome.addedCount, 9) // 10 条中 ⌃C 已存在
+        XCTAssertEqual(presetOutcome.skippedCount, 1)
+    }
+
+    func testConfigurationPersistsKeyboardCustomizationsAndMigratesLegacyWithoutFields() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("configuration.json")
+
+        var config = Configuration()
+        config.singleKeyMappings = [SingleKeyRule(sourceUsage: 0x39, destinationUsage: 0x29, enabled: true)]
+        config.shortcutMapping = ShortcutMappingPreference(
+            enabled: true,
+            scope: .onlyWhenExternalKeyboardConnected,
+            rules: ShortcutPresetPack.vimArrows.rules,
+            excludedBundleIDs: ["com.apple.Terminal"]
+        )
+        let store = ConfigurationStore(url: url)
+        try store.save(config)
+        XCTAssertEqual(try store.load(), config)
+
+        // 旧版配置缺少 singleKeyMappings 与 shortcutMapping 字段时应安全回退默认值
+        let legacyV3JSON = """
+        {
+          "schemaVersion": 3,
+          "onboardingComplete": true,
+          "preferredMode": "windows"
+        }
+        """
+        try Data(legacyV3JSON.utf8).write(to: url)
+        let migrated = try store.load()
+        XCTAssertEqual(migrated.schemaVersion, 3)
+        XCTAssertEqual(migrated.singleKeyMappings, SingleKeyRule.defaultMacLayout)
+        XCTAssertFalse(migrated.shortcutMapping.enabled)
+        XCTAssertTrue(migrated.shortcutMapping.rules.isEmpty)
+    }
+
+    func testStressShortcutRemapState50kEventsZeroLeak() {
+        let pref = ShortcutMappingPreference(
+            enabled: true,
+            scope: .always,
+            rules: ShortcutPresetPack.windowsEditing.rules + ShortcutPresetPack.windowsNavigation.rules,
+            excludedBundleIDs: ["com.apple.Terminal"]
+        )
+        var state = ShortcutRemapState()
+        let start = CFAbsoluteTimeGetCurrent()
+        var remappedCount = 0
+
+        for i in 0..<25_000 {
+            let keyCode: UInt16 = (i % 2 == 0) ? 0x08 : 0x73
+            let mods: ShortcutModifier = (i % 2 == 0) ? .control : []
+            let bundle = (i % 13 == 0) ? "com.apple.Terminal" : "com.apple.Safari"
+
+            let down = ShortcutKeyInput(keyCode: keyCode, modifiers: mods, isKeyDown: true, frontmostBundleID: bundle)
+            if case .remap = state.process(input: down, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false) {
+                remappedCount += 1
+            }
+
+            let up = ShortcutKeyInput(keyCode: keyCode, modifiers: [], isKeyDown: false, frontmostBundleID: bundle)
+            _ = state.process(input: up, preference: pref, isExternalKeyboardOnline: true, isRecordingSuspended: false)
+        }
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertGreaterThan(remappedCount, 20_000)
+        XCTAssertEqual(state.activeRemapCount, 0)
+        XCTAssertLessThan(elapsed, 0.5)
+    }
 }

@@ -131,3 +131,42 @@ public enum ColorTemperatureMath {
         )
     }
 }
+
+public struct CombinedBrightnessOutput: Equatable, Sendable {
+    public let hardwareRatio: Double
+    public let softwareBrightness: Double
+
+    public init(hardwareRatio: Double, softwareBrightness: Double) {
+        self.hardwareRatio = hardwareRatio
+        self.softwareBrightness = softwareBrightness
+    }
+}
+
+/// 对标 BetterDisplay「组合亮度」模型的软硬协同映射：
+/// - `0% ... 20%`：硬件背光保持 `0%`，软件 Gamma LUT 从 `0.18` 到 `1.0` 无级连续调暗；
+/// - `20% ... 100%`：软件保持 `1.0` 单位增益，硬件背光线性覆盖 `0% ... 100%`。
+public enum CombinedBrightnessMath {
+    public static let softwareCutoff: Double = 0.20
+    public static let minSoftwareBrightness: Double = 0.18
+
+    public static func decompose(_ combined: Double) -> CombinedBrightnessOutput {
+        let clamped = min(max(combined, 0.0), 1.0)
+        if clamped <= softwareCutoff {
+            let t = clamped / softwareCutoff
+            let sw = minSoftwareBrightness + t * (1.0 - minSoftwareBrightness)
+            return CombinedBrightnessOutput(hardwareRatio: 0.0, softwareBrightness: sw)
+        }
+        let hw = (clamped - softwareCutoff) / (1.0 - softwareCutoff)
+        return CombinedBrightnessOutput(hardwareRatio: min(max(hw, 0.0), 1.0), softwareBrightness: 1.0)
+    }
+
+    public static func combine(hardwareRatio: Double, softwareBrightness: Double) -> Double {
+        let hw = min(max(hardwareRatio, 0.0), 1.0)
+        let sw = min(max(softwareBrightness, minSoftwareBrightness), 1.0)
+        if hw <= 0.005 && sw < 0.995 {
+            let t = (sw - minSoftwareBrightness) / (1.0 - minSoftwareBrightness)
+            return min(max(t * softwareCutoff, 0.0), softwareCutoff)
+        }
+        return min(max(softwareCutoff + hw * (1.0 - softwareCutoff), 0.0), 1.0)
+    }
+}

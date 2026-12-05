@@ -73,11 +73,11 @@ struct SettingsWindowView: View {
         .sheet(isPresented: $bindableState.showingOnboarding) {
             onboardingSheet(theme: theme)
         }
-        .alert("启用 Mac 键位布局？", isPresented: $bindableState.confirmingWindowsInSettings) {
+        .alert("启用外接键盘单键映射？", isPresented: $bindableState.confirmingWindowsInSettings) {
             Button("取消", role: .cancel) {}
-            Button("启用") { state.applyWindowsKeyboard() }
+            Button("启用") { state.applySingleKeyMappings() }
         } message: {
-            Text("物理 Alt 将变为 Command，物理 Win 将变为 Option，Ctrl 保持 Control。可随时暂停并恢复。")
+            Text("将向外接键盘写入 \(state.enabledSingleKeyRuleCount) 条自定义单键映射（默认：Alt 变为 Command，Win 变为 Option），内置键盘保持原样，可随时暂停并恢复。")
         }
     }
 
@@ -122,7 +122,7 @@ struct SettingsWindowView: View {
             Text("欢迎使用 DeskBridge")
                 .font(.title.bold())
             Text("DeskBridge 是一款极致轻量的 macOS 菜单栏桌面外设控制中心，统一管理外接显示器、外接键盘与外接鼠标。")
-            Text("• 显示器：亮度（原生/DDC/软调光）、刷新率、ColorSync 色彩与通用 HiDPI 增强。\n• 键盘：外接键盘 Mac 键位安全映射与崩溃恢复日志。\n• 鼠标：外接鼠标独立反向滚轮、按需平滑滚动与应用例外（按需授权，绝不监听键盘）。\n• 极低内存：启动静默驻留菜单栏，关闭控台即释放可重建缓存。")
+            Text("• 显示器：亮度（原生/DDC/软调光）、刷新率、ColorSync 色彩与通用 HiDPI 增强。\n• 键盘：外接键盘单键与可选组合快捷键自定义映射，带崩溃恢复日志。\n• 鼠标：外接鼠标独立反向滚轮、按需平滑滚动与应用例外（按需授权，不监听键盘）。\n• 极低内存：启动静默驻留菜单栏，关闭控台即释放可重建缓存。")
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()

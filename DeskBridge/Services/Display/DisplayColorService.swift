@@ -111,7 +111,10 @@ final class DisplayColorService {
 
         if lut.isIdentity {
             if modifiedDisplays.remove(displayID) != nil {
-                CGDisplayRestoreColorSyncSettings()
+                var red = lut.red
+                var green = lut.green
+                var blue = lut.blue
+                _ = CGSetDisplayTransferByTable(displayID, UInt32(red.count), &red, &green, &blue)
             }
             return
         }

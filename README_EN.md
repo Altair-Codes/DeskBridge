@@ -24,7 +24,7 @@
 | **Resident Footprint** | ~150–350 MB combined | **~20 MB physical footprint** (caches auto-trimmed when closed) |
 | **Idle CPU Usage** | Background daemons & timers | **0.0% idle CPU** (pure IOKit & CoreGraphics event-driven) |
 | **UI Adaptation** | Fragmented styles | **macOS 26/27 Liquid Glass** + **macOS 15 Classic Solid** themes |
-| **Privacy Boundary** | Broad input monitoring | **Zero keylogging**; Accessibility requested only if mouse module is enabled |
+| **Privacy Boundary** | Broad input monitoring | **On-demand permissions**; zero keyboard monitoring for single-key mapping or when shortcut remapping is off |
 | **In-App Updates** | Manual re-download | **Built-in GitHub Releases hot-updater** (SHA-256 verified) |
 
 ---
@@ -40,9 +40,10 @@
   - Filters out impractical half-resolution modes (e.g., `1280×720` on 2K monitors) and injects native macOS Display Override profiles to unlock **native-resolution 2× HiDPI (`2560×1440` HiDPI)** and custom logical resolutions;
   - Pure single-pipeline GPU scaling with zero virtual display mirroring overhead and one-click restore.
 
-### 2. Per-Device Keyboard Mapping
+### 2. Per-Device Single-Key & Custom Shortcut Mapping
 - Matches external keyboards strictly by `VendorID` / `ProductID` / `LocationID` so the built-in MacBook keyboard is never altered.
-- Maps external Windows keys to Mac layout (`Ctrl → Control ⌃`, `Win → Option ⌥`, `Alt → Command ⌘`) with journaled transaction rollback on pause, quit, or unexpected termination.
+- Custom single-key `hidutil` rules (defaulting to `Alt → Command ⌘`, `Win → Option ⌥`, plus presets like `Caps Lock → Esc / Control`) with journaled transaction rollback on pause, quit, or unexpected termination.
+- Optional custom shortcut remapping (via on-demand `CGEventTap`, e.g., `Ctrl+C/V/X/Z`, `Home/End → ⌘←/→`, `⌥+HJKL` arrows) with built-in key recorder, one-click preset packs, global vs. external-keyboard-only scope, and per-app exclusions.
 
 ### 3. Lightweight Mouse Scroll Control
 - Separates continuous Trackpad / Magic Mouse gestures from notched external mouse wheel events, reversing only the external mouse while keeping Trackpad natural scrolling intact.

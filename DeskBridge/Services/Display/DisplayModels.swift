@@ -3,15 +3,21 @@ import Foundation
 
 enum BrightnessControlMode: String, Equatable, Sendable {
     case native
+    case combined
     case ddc
     case software
 
     var badgeTitle: String {
         switch self {
         case .native: return "原生亮度"
+        case .combined: return "组合亮度"
         case .ddc: return "DDC 硬件"
         case .software: return "软件调光"
         }
+    }
+
+    var supportsCombinedToggle: Bool {
+        self == .combined || self == .ddc
     }
 }
 
