@@ -958,11 +958,25 @@ final class AppState {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
         process.arguments = ["reset", "Accessibility", bundleID]
-        try? process.run()
-        process.waitUntilExit()
-        mouseMessage = "已清除旧辅助功能记录。请在打开的系统设置中重新勾选 DeskBridge，然后点击「重启 DeskBridge」。"
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        var resetSucceeded = false
+        do {
+            try process.run()
+            process.waitUntilExit()
+            resetSucceeded = (process.terminationStatus == 0)
+        } catch {
+            resetSucceeded = false
+        }
         openAccessibilitySettings()
         refreshAccessibilityPermission()
+        if !accessibilityTrusted {
+            if resetSucceeded {
+                mouseMessage = "已清除旧辅助功能记录。请在打开的系统设置「辅助功能」中点击「+」添加 DeskBridge 并开启开关，然后点击「重启 DeskBridge」。"
+            } else {
+                mouseMessage = "系统级授权记录需在打开的「辅助功能」列表中先选中 DeskBridge 点击左下角「−」彻底删除，再点「+」重新添加并开启开关，最后「重启 DeskBridge」。"
+            }
+        }
     }
 
     func relaunchApplication() {
