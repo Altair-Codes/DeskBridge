@@ -2,32 +2,32 @@ import SwiftUI
 
 struct SettingsWindowView: View {
     @Environment(AppState.self) private var state
-
-    private let sidebarWidth: CGFloat = 176
+    @State private var widthClass: DeskBridgeWidthClass = .regular
 
     var body: some View {
         @Bindable var bindableState = state
         let theme = state.resolvedTheme
+        let metrics = DeskBridgeLayoutMetrics.forWidthClass(widthClass)
 
         HStack(spacing: 0) {
             HStack(spacing: 0) {
                 sidebarColumn(theme: theme)
-                    .frame(width: sidebarWidth)
+                    .frame(width: metrics.sidebarWidth)
                 Divider()
                     .opacity(0.55)
             }
-            .frame(width: state.isSidebarVisible ? sidebarWidth + 1 : 0, alignment: .trailing)
+            .frame(width: state.isSidebarVisible ? metrics.sidebarWidth + 1 : 0, alignment: .trailing)
             .clipped()
             .opacity(state.isSidebarVisible ? 1 : 0)
             .allowsHitTesting(state.isSidebarVisible)
             .accessibilityHidden(!state.isSidebarVisible)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Text(state.selection?.rawValue ?? SectionID.overview.rawValue)
                             .font(.largeTitle.bold())
-                        Spacer()
+                        Spacer(minLength: 8)
                         DeskBridgeStatusBadge(
                             text: "\(AppTheme.systemVersionDescription) · \(theme.title)",
                             tint: theme == .liquidGlass ? .blue : .secondary,
@@ -56,12 +56,19 @@ struct SettingsWindowView: View {
                         AppSettingsSectionView()
                     }
                 }
-                .padding(24)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(metrics.pagePadding)
+                .frame(maxWidth: metrics.maxReadableWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
                 .geometryGroup()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: DeskBridgeWidthClass.self) { proxy in
+                DeskBridgeWidthClass.from(contentWidth: proxy.size.width)
+            } action: { _, newClass in
+                widthClass = newClass
+            }
         }
+        .environment(\.deskBridgeLayoutMetrics, metrics)
         .clipped()
         .background(
             theme == .classic

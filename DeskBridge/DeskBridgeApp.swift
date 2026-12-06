@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var popover: NSPopover?
     private var settingsWindow: NSWindow?
     private var suppressNextToggleUntil: TimeInterval = 0
+    private var screenChangeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         appState.onIconVisibilityChanged = { [weak self] showMenuBar, showDock in
@@ -29,6 +30,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                 showDock: showDock,
                 preserveOpenWindow: true
             )
+        }
+
+        screenChangeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.clampSettingsWindowToScreenIfNeeded()
+            }
         }
 
         let showMenuBar = appState.configuration.showMenuBarIcon
@@ -168,12 +179,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     private func openSettingsWindow(preferredScreen: NSScreen?) {
         if let window = settingsWindow {
+            clampSettingsWindowToScreenIfNeeded()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
 
-        let initialSize = NSSize(width: 840, height: 580)
+        let targetScreen = preferredScreen ?? NSScreen.main ?? NSScreen.screens.first
+        let initialSize = Self.recommendedWindowSize(for: targetScreen?.visibleFrame)
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -182,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         )
         window.title = "DeskBridge"
         window.toolbarStyle = .unified
-        window.minSize = NSSize(width: 760, height: 520)
+        window.minSize = NSSize(width: 640, height: 480)
         window.isReleasedWhenClosed = false
         window.delegate = self
 
@@ -200,7 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         hosting.sizingOptions = []
         window.contentViewController = hosting
 
-        if let visibleFrame = (preferredScreen ?? NSScreen.main)?.visibleFrame {
+        if let visibleFrame = targetScreen?.visibleFrame {
             let origin = NSPoint(
                 x: visibleFrame.midX - initialSize.width / 2,
                 y: visibleFrame.midY - initialSize.height / 2
@@ -214,6 +227,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         settingsWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private static func recommendedWindowSize(for visibleFrame: NSRect?) -> NSSize {
+        guard let visibleFrame else {
+            return NSSize(width: 880, height: 620)
+        }
+        let maxAllowedWidth = max(640, visibleFrame.width - 48)
+        let maxAllowedHeight = max(480, visibleFrame.height - 48)
+        let targetWidth = min(max((visibleFrame.width * 0.58).rounded(), 760), min(1060, maxAllowedWidth))
+        let targetHeight = min(max((visibleFrame.height * 0.74).rounded(), 540), min(780, maxAllowedHeight))
+        return NSSize(width: targetWidth, height: targetHeight)
+    }
+
+    private func clampSettingsWindowToScreenIfNeeded() {
+        guard let window = settingsWindow,
+              let visibleFrame = (window.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else {
+            return
+        }
+        var frame = window.frame
+        let maxW = max(window.minSize.width, visibleFrame.width - 24)
+        let maxH = max(window.minSize.height, visibleFrame.height - 24)
+        var changed = false
+        if frame.width > maxW {
+            frame.size.width = maxW
+            changed = true
+        }
+        if frame.height > maxH {
+            frame.size.height = maxH
+            changed = true
+        }
+        if frame.maxX > visibleFrame.maxX {
+            frame.origin.x = max(visibleFrame.minX, visibleFrame.maxX - frame.width)
+            changed = true
+        }
+        if frame.minX < visibleFrame.minX {
+            frame.origin.x = visibleFrame.minX
+            changed = true
+        }
+        if frame.maxY > visibleFrame.maxY {
+            frame.origin.y = max(visibleFrame.minY, visibleFrame.maxY - frame.height)
+            changed = true
+        }
+        if frame.minY < visibleFrame.minY {
+            frame.origin.y = visibleFrame.minY
+            changed = true
+        }
+        if changed {
+            window.setFrame(frame, display: true, animate: true)
+        }
     }
 
     func windowWillClose(_ notification: Notification) {

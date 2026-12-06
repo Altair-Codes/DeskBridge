@@ -99,7 +99,7 @@ struct AppSettingsSectionView: View {
                     )
                 )
 
-                HStack(spacing: 10) {
+                DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                     DeskBridgeActionButton(
                         state.isCheckingUpdate ? "正在检查…" : "检查更新",
                         systemImage: "arrow.triangle.2.circlepath",
@@ -132,7 +132,7 @@ struct AppSettingsSectionView: View {
                             ProgressView(value: state.downloadProgress)
                         }
 
-                        HStack(spacing: 10) {
+                        DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                             DeskBridgeActionButton(
                                 state.isDownloadingUpdate ? "正在下载校验…" : "立即下载并重启更新",
                                 systemImage: "arrow.down.circle.fill",
@@ -159,7 +159,7 @@ struct AppSettingsSectionView: View {
             VStack(alignment: .leading, spacing: 10) {
                 LabeledContent("登录时启动", value: state.loginStatus)
                     .font(.headline)
-                HStack(spacing: 8) {
+                DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                     DeskBridgeActionButton("开启", theme: theme, role: .secondary) {
                         state.setLogin(enabled: true)
                     }
@@ -194,7 +194,7 @@ struct AppSettingsSectionView: View {
                     )
                 }
 
-                HStack(spacing: 8) {
+                DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                     DeskBridgeActionButton("刷新内存读数", theme: theme, role: .secondary) {
                         state.sampleMemoryFootprint()
                     }

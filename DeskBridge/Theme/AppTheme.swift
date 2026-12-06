@@ -37,7 +37,168 @@ enum AppTheme {
     }
 }
 
+enum DeskBridgeWidthClass: Equatable, Sendable {
+    case compact
+    case regular
+    case wide
+
+    static func from(contentWidth: CGFloat) -> DeskBridgeWidthClass {
+        if contentWidth < 680 {
+            return .compact
+        }
+        if contentWidth <= 980 {
+            return .regular
+        }
+        return .wide
+    }
+}
+
+struct DeskBridgeLayoutMetrics: Equatable, Sendable {
+    let widthClass: DeskBridgeWidthClass
+    let pagePadding: CGFloat
+    let cardPadding: CGFloat
+    let sectionSpacing: CGFloat
+    let sidebarWidth: CGFloat
+    let overviewColumns: Int
+    let maxReadableWidth: CGFloat
+
+    static func forWidthClass(_ widthClass: DeskBridgeWidthClass) -> DeskBridgeLayoutMetrics {
+        switch widthClass {
+        case .compact:
+            return DeskBridgeLayoutMetrics(
+                widthClass: .compact,
+                pagePadding: 16,
+                cardPadding: 12,
+                sectionSpacing: 12,
+                sidebarWidth: 152,
+                overviewColumns: 1,
+                maxReadableWidth: .infinity
+            )
+        case .regular:
+            return DeskBridgeLayoutMetrics(
+                widthClass: .regular,
+                pagePadding: 20,
+                cardPadding: 15,
+                sectionSpacing: 14,
+                sidebarWidth: 172,
+                overviewColumns: 2,
+                maxReadableWidth: .infinity
+            )
+        case .wide:
+            return DeskBridgeLayoutMetrics(
+                widthClass: .wide,
+                pagePadding: 24,
+                cardPadding: 16,
+                sectionSpacing: 16,
+                sidebarWidth: 184,
+                overviewColumns: 2,
+                maxReadableWidth: 1120
+            )
+        }
+    }
+
+    static let `default` = DeskBridgeLayoutMetrics.forWidthClass(.regular)
+}
+
+private struct DeskBridgeLayoutMetricsKey: EnvironmentKey {
+    static let defaultValue: DeskBridgeLayoutMetrics = .default
+}
+
+extension EnvironmentValues {
+    var deskBridgeLayoutMetrics: DeskBridgeLayoutMetrics {
+        get { self[DeskBridgeLayoutMetricsKey.self] }
+        set { self[DeskBridgeLayoutMetricsKey.self] = newValue }
+    }
+}
+
+/// 原生 SwiftUI 流式换行布局：按子视图自然宽度横向排列，超出可用宽度时自动优雅折行，消除不同分辨率下按钮被挤压成两行的问题。
+struct DeskBridgeFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 8
+    var alignment: VerticalAlignment = .center
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let layout = computeRows(maxWidth: maxWidth, subviews: subviews)
+        return layout.totalSize
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        let layout = computeRows(maxWidth: maxWidth, subviews: subviews)
+
+        var y = bounds.minY
+        for row in layout.rows {
+            var x = bounds.minX
+            for item in row.items {
+                let yOffset: CGFloat
+                switch alignment {
+                case .top:
+                    yOffset = 0
+                case .bottom:
+                    yOffset = row.height - item.size.height
+                default:
+                    yOffset = (row.height - item.size.height) * 0.5
+                }
+                item.subview.place(
+                    at: CGPoint(x: x, y: y + yOffset),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(item.size)
+                )
+                x += item.size.width + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private struct RowItem {
+        let subview: LayoutSubview
+        let size: CGSize
+    }
+
+    private struct Row {
+        var items: [RowItem] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> (rows: [Row], totalSize: CGSize) {
+        guard !subviews.isEmpty else {
+            return ([], .zero)
+        }
+
+        let limit = (maxWidth.isFinite && maxWidth > 0) ? maxWidth : CGFloat.greatestFiniteMagnitude
+        var rows: [Row] = [Row()]
+        var maxUsedWidth: CGFloat = 0
+
+        for subview in subviews {
+            var size = subview.sizeThatFits(.unspecified)
+            if size.width > limit {
+                size = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+            }
+            let currentIdx = rows.count - 1
+            let needed = rows[currentIdx].items.isEmpty ? size.width : (rows[currentIdx].width + spacing + size.width)
+            if !rows[currentIdx].items.isEmpty && needed > limit {
+                maxUsedWidth = max(maxUsedWidth, rows[currentIdx].width)
+                rows.append(Row(items: [RowItem(subview: subview, size: size)], width: size.width, height: size.height))
+            } else {
+                rows[currentIdx].items.append(RowItem(subview: subview, size: size))
+                rows[currentIdx].width = needed
+                rows[currentIdx].height = max(rows[currentIdx].height, size.height)
+            }
+        }
+
+        if let last = rows.last {
+            maxUsedWidth = max(maxUsedWidth, last.width)
+        }
+        let totalHeight = rows.reduce(0) { $0 + $1.height } + CGFloat(max(0, rows.count - 1)) * lineSpacing
+        let resolvedWidth = maxWidth.isFinite ? max(maxUsedWidth, min(maxWidth, maxUsedWidth)) : maxUsedWidth
+        return (rows, CGSize(width: resolvedWidth, height: totalHeight))
+    }
+}
+
 struct DeskBridgeCard<Content: View>: View {
+    @Environment(\.deskBridgeLayoutMetrics) private var metrics
     let theme: ResolvedTheme
     @ViewBuilder let content: Content
 
@@ -58,7 +219,7 @@ struct DeskBridgeCard<Content: View>: View {
     private var liquidSurfaceCard: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         return content
-            .padding(16)
+            .padding(metrics.cardPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 shape.fill(Color(nsColor: .controlBackgroundColor).opacity(0.76))
@@ -80,8 +241,9 @@ struct DeskBridgeCard<Content: View>: View {
     }
 
     private var classicCard: some View {
-        content
-            .padding(14)
+        let compactPad = max(10, metrics.cardPadding - 2)
+        return content
+            .padding(compactPad)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 Color(nsColor: .controlBackgroundColor),
@@ -145,6 +307,8 @@ struct DeskBridgeActionButton: View {
                 Text(title)
             }
         }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: true)
 
         if theme == .liquidGlass {
             Button(action: action) { label }
@@ -217,6 +381,8 @@ struct DeskBridgeStatusBadge: View {
     var body: some View {
         Text(text)
             .font(.caption.weight(.medium))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: true)
             .foregroundStyle(tint)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)

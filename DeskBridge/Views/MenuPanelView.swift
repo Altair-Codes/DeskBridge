@@ -8,31 +8,40 @@ struct MenuPanelView: View {
 
     var body: some View {
         let theme = state.resolvedTheme
+        let screenWidth = NSScreen.main?.visibleFrame.width ?? 1440
+        let screenHeight = NSScreen.main?.visibleFrame.height ?? 900
+        let popoverWidth: CGFloat = min(max((screenWidth * 0.24).rounded(), 348), 388)
+        let maxPopoverHeight: CGFloat = max(420, (screenHeight * 0.78).rounded())
 
         DeskBridgeGlassContainer(theme: theme, spacing: 4) {
-            VStack(alignment: .leading, spacing: 10) {
-                headerRow(theme: theme)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 10) {
+                    headerRow(theme: theme)
 
-                if state.displays.count > 1 {
-                    displayPicker(theme: theme)
-                }
-
-                if let display = state.selectedDisplay {
-                    displayQuickCard(display: display, theme: theme)
-                } else {
-                    DeskBridgeCard(theme: theme) {
-                        Text("未检测到在线显示器")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    if state.displays.count > 1 {
+                        displayPicker(theme: theme)
                     }
-                }
 
-                keyboardQuickCard(theme: theme)
-                mouseQuickCard(theme: theme)
-                footerRow(theme: theme)
+                    if let display = state.selectedDisplay {
+                        displayQuickCard(display: display, theme: theme)
+                    } else {
+                        DeskBridgeCard(theme: theme) {
+                            Text("未检测到在线显示器")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    keyboardQuickCard(theme: theme)
+                    mouseQuickCard(theme: theme)
+                    footerRow(theme: theme)
+                }
+                .padding(14)
+                .frame(width: popoverWidth, alignment: .leading)
             }
-            .padding(14)
-            .frame(width: 356, alignment: .leading)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(width: popoverWidth)
+            .frame(maxHeight: maxPopoverHeight)
             .background(theme == .classic ? Color(nsColor: .windowBackgroundColor) : .clear)
         }
         .onAppear { state.setMenuPopoverOpen(true) }

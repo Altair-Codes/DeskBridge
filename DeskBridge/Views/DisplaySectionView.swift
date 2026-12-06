@@ -89,14 +89,18 @@ struct DisplaySectionView: View {
                     )
                 }
 
-                HStack(spacing: 16) {
+                DeskBridgeFlowLayout(spacing: 16, lineSpacing: 6) {
                     LabeledContent("屏幕类型", value: "\(display.hardwareTypeLabel)（\(display.arrangementRole.title)）")
+                        .fixedSize()
                     LabeledContent("物理分辨率", value: display.nativeSummary)
+                        .fixedSize()
                     LabeledContent("当前逻辑分辨率", value: "\(display.logicalWidth) × \(display.logicalHeight)")
+                        .fixedSize()
                     LabeledContent(
                         "刷新率 / 色深",
                         value: "\(display.refreshRate > 0 ? String(format: "%.0f Hz", display.refreshRate.rounded()) : "Auto")\(display.currentIsVariableRefresh ? " VRR" : "") · \(display.currentBitsPerSample)-bit"
                     )
+                    .fixedSize()
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -156,7 +160,7 @@ struct DisplaySectionView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("刷新率（支持固定与 VRR 可变刷新率）")
                             .font(.subheadline.weight(.medium))
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
+                        DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                             ForEach(display.refreshOptions) { option in
                                 let isCurrent = (option.modeNumber != nil)
                                     ? (abs(option.refreshRate - display.refreshRate) < 0.5 && option.isVariable == display.currentIsVariableRefresh)
@@ -177,7 +181,7 @@ struct DisplaySectionView: View {
 
                 if display.colorDepthOptions.count > 1 || display.canRotate {
                     Divider()
-                    HStack(spacing: 18) {
+                    DeskBridgeFlowLayout(spacing: 18, lineSpacing: 8) {
                         if display.colorDepthOptions.count > 1 {
                             HStack(spacing: 6) {
                                 Text("色深")
@@ -213,7 +217,6 @@ struct DisplaySectionView: View {
                                 }
                             }
                         }
-                        Spacer()
                     }
                 }
             }
@@ -275,25 +278,27 @@ struct DisplaySectionView: View {
 
             if display.isCurrentlyHiDPI {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 12) {
-                        Text("当前已在 \(display.logicalWidth) × \(display.logicalHeight) 分辨率下开启系统单管线原生 HiDPI（底层渲染缓冲 \(display.backingSummary)），零虚拟屏、零鼠标偏移。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        if display.logicalWidth != display.nativePixelWidth,
-                           let nativePreset = eval.usableNativePresets.first(where: \.isNativeResolutionMatch) {
-                            DeskBridgeActionButton("切回原分辨率 \(display.nativeSummary) HiDPI", theme: theme, role: .primary) {
-                                Task { await state.applyHiDPIPreset(nativePreset, for: display) }
+                    Text("当前已在 \(display.logicalWidth) × \(display.logicalHeight) 分辨率下开启系统单管线原生 HiDPI（底层渲染缓冲 \(display.backingSummary)），零虚拟屏、零鼠标偏移。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+
+                    if display.logicalWidth != display.nativePixelWidth || display.canRestoreNativeLoDPI {
+                        DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
+                            if display.logicalWidth != display.nativePixelWidth,
+                               let nativePreset = eval.usableNativePresets.first(where: \.isNativeResolutionMatch) {
+                                DeskBridgeActionButton("切回原分辨率 \(display.nativeSummary) HiDPI", theme: theme, role: .primary) {
+                                    Task { await state.applyHiDPIPreset(nativePreset, for: display) }
+                                }
+                                .controlSize(.small)
+                                .disabled(state.isApplyingDisplayAction)
                             }
-                            .controlSize(.small)
-                            .disabled(state.isApplyingDisplayAction)
-                        }
-                        if display.canRestoreNativeLoDPI {
-                            DeskBridgeActionButton("关闭 HiDPI（恢复 1× LoDPI）", theme: theme, role: .secondary) {
-                                state.restoreNativeLoDPI(for: display)
+                            if display.canRestoreNativeLoDPI {
+                                DeskBridgeActionButton("关闭 HiDPI（恢复 1× LoDPI）", theme: theme, role: .secondary) {
+                                    state.restoreNativeLoDPI(for: display)
+                                }
+                                .controlSize(.small)
+                                .disabled(state.isApplyingDisplayAction)
                             }
-                            .controlSize(.small)
-                            .disabled(state.isApplyingDisplayAction)
                         }
                     }
 
@@ -308,7 +313,7 @@ struct DisplaySectionView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 10) {
+                DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                     DeskBridgeActionButton(
                         inPlacePrimaryButtonTitle(for: display),
                         systemImage: "sparkles",
@@ -435,7 +440,7 @@ struct DisplaySectionView: View {
             }
 
             if !customResolutions.isEmpty {
-                HStack(spacing: 6) {
+                DeskBridgeFlowLayout(spacing: 6, lineSpacing: 6) {
                     ForEach(customResolutions) { custom in
                         HStack(spacing: 4) {
                             Text("\(custom.width)×\(custom.height)")
@@ -456,7 +461,7 @@ struct DisplaySectionView: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                 DeskBridgeActionButton("重写系统 Override 配置", theme: theme, role: .secondary) {
                     Task { await state.installNativeHiDPI(for: display) }
                 }
@@ -489,16 +494,19 @@ struct DisplaySectionView: View {
 
                         Text("\(preset.logicalWidth) × \(preset.logicalHeight)")
                             .font(.subheadline.monospacedDigit().weight(isCurrent ? .semibold : .regular))
+                            .lineLimit(1)
                             .foregroundStyle(.primary)
 
                         Text(preset.isNativeResolutionMatch ? "原分辨率原生 HiDPI（不缩放）" : "原生 HiDPI")
                             .font(.caption)
+                            .lineLimit(1)
                             .foregroundStyle(preset.isNativeResolutionMatch ? Color.blue : Color.secondary)
 
-                        Spacer()
+                        Spacer(minLength: 8)
 
                         Text("渲染 \(preset.backingWidth) × \(preset.backingHeight)")
                             .font(.caption.monospacedDigit())
+                            .lineLimit(1)
                             .foregroundStyle(.secondary)
 
                         if isCurrent {
@@ -620,7 +628,7 @@ struct DisplaySectionView: View {
                             onCommit: { state.updateColorAdjustment(for: display, kelvin: $0) }
                         )
 
-                        HStack(spacing: 8) {
+                        DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                             Text("快捷预设")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -896,7 +904,7 @@ struct DisplaySectionView: View {
                         .font(.caption)
 
                         if eyeCare.scheduleEnabled {
-                            HStack(spacing: 12) {
+                            DeskBridgeFlowLayout(spacing: 12, lineSpacing: 8) {
                                 Picker("开始时间", selection: Binding(
                                     get: { eyeCare.startHour },
                                     set: { h in state.updateEyeCare { $0.startHour = h } }
@@ -905,7 +913,7 @@ struct DisplaySectionView: View {
                                         Text(String(format: "%02d:00", hour)).tag(hour)
                                     }
                                 }
-                                .frame(maxWidth: 150)
+                                .frame(width: 145)
 
                                 Picker("结束时间", selection: Binding(
                                     get: { eyeCare.endHour },
@@ -915,7 +923,7 @@ struct DisplaySectionView: View {
                                         Text(String(format: "%02d:00", hour)).tag(hour)
                                     }
                                 }
-                                .frame(maxWidth: 150)
+                                .frame(width: 145)
 
                                 Picker("平滑过渡", selection: Binding(
                                     get: { eyeCare.transitionMinutes },
@@ -925,7 +933,7 @@ struct DisplaySectionView: View {
                                         Text("\(mins) 分钟").tag(mins)
                                     }
                                 }
-                                .frame(maxWidth: 150)
+                                .frame(width: 145)
                             }
                             .font(.caption)
                         }
@@ -974,7 +982,7 @@ struct DisplaySectionView: View {
                     }
 
                     if ambient.enabled {
-                        HStack(spacing: 10) {
+                        DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                             Picker("物理摄像头", selection: Binding(
                                 get: { ambient.preferredCameraUniqueID ?? state.availableCameras.first?.uniqueID ?? "" },
                                 set: { uid in state.updateAmbientCamera { $0.preferredCameraUniqueID = uid.isEmpty ? nil : uid } }
@@ -987,7 +995,7 @@ struct DisplaySectionView: View {
                                     }
                                 }
                             }
-                            .frame(maxWidth: 230)
+                            .frame(width: 220)
 
                             Picker("策略", selection: Binding(
                                 get: { ambient.samplingMode },
@@ -997,7 +1005,7 @@ struct DisplaySectionView: View {
                                     Text(mode == .adaptiveBackoff ? "智能退避" : "仅手动/唤醒").tag(mode)
                                 }
                             }
-                            .frame(maxWidth: 165)
+                            .frame(width: 165)
 
                             if ambient.samplingMode == .adaptiveBackoff {
                                 Picker("基准间隔", selection: Binding(
@@ -1008,12 +1016,12 @@ struct DisplaySectionView: View {
                                         Text("每 \(sec) 秒").tag(sec)
                                     }
                                 }
-                                .frame(maxWidth: 130)
+                                .frame(width: 135)
                             }
                         }
                         .font(.caption)
 
-                        HStack(spacing: 8) {
+                        DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                             DeskBridgeActionButton(
                                 state.isCalibratingCamera ? "正在校准顶光..." : "一键校准当前顶光",
                                 systemImage: "scope",
@@ -1040,7 +1048,7 @@ struct DisplaySectionView: View {
                             }
                         }
 
-                        HStack(spacing: 16) {
+                        DeskBridgeFlowLayout(spacing: 14, lineSpacing: 6) {
                             Toggle("自动调节显示器亮度", isOn: Binding(
                                 get: { ambient.autoBrightnessEnabled },
                                 set: { v in state.updateAmbientCamera { $0.autoBrightnessEnabled = v } }
@@ -1181,15 +1189,15 @@ struct DisplaySectionView: View {
 
                 // 4. MiniMax AI 智能调色助手
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
+                    DeskBridgeFlowLayout(spacing: 8, lineSpacing: 6) {
                         Label("MiniMax AI 智能调色分析", systemImage: "wand.and.stars")
                             .font(.subheadline.weight(.medium))
+                            .fixedSize(horizontal: true, vertical: true)
                         DeskBridgeStatusBadge(
                             text: state.aiContextSummaryText(),
                             tint: .blue,
                             theme: theme
                         )
-                        Spacer()
                         if state.configuration.ambientCamera.aiAnchorByDisplay[display.storageKey] != nil {
                             DeskBridgeStatusBadge(text: "AI 锚点跟踪中", tint: .purple, theme: theme)
                             Button("清除锚点") {
@@ -1253,7 +1261,7 @@ struct DisplaySectionView: View {
                             Text(rec.rationale)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            HStack(spacing: 8) {
+                            DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                                 DeskBridgeActionButton("应用到当前屏幕", theme: theme, role: .primary) {
                                     state.applyMiniMaxRecommendation(rec, for: display)
                                 }
@@ -1261,10 +1269,10 @@ struct DisplaySectionView: View {
 
                                 TextField("目标 Bundle ID", text: $miniMaxSaveBundleID)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: 180)
+                                    .frame(width: 170)
                                 TextField("App 名", text: $miniMaxSaveAppName)
                                     .textFieldStyle(.roundedBorder)
-                                    .frame(maxWidth: 110)
+                                    .frame(width: 110)
 
                                 DeskBridgeActionButton("存为 App 规则", theme: theme, role: .secondary) {
                                     let bid = miniMaxSaveBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1317,7 +1325,7 @@ struct DisplaySectionView: View {
             }
 
             if solar.enabled {
-                HStack(spacing: 8) {
+                DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                     Menu("预设城市：\(solar.cityName)") {
                         ForEach(SolarCityPreset.chinaPresets) { city in
                             Button("\(city.name)（\(String(format: "%.2f°, %.2f°", city.latitude, city.longitude))）") {
@@ -1333,19 +1341,21 @@ struct DisplaySectionView: View {
                     }
                     .controlSize(.small)
 
-                    Text("纬度")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("34.7466", text: $latitudeInput)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 80)
+                    HStack(spacing: 6) {
+                        Text("纬度")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("34.7466", text: $latitudeInput)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 78)
 
-                    Text("经度")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("113.6253", text: $longitudeInput)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 84)
+                        Text("经度")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField("113.6253", text: $longitudeInput)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 82)
+                    }
 
                     DeskBridgeActionButton("应用坐标", theme: theme, role: .secondary) {
                         if let lat = Double(latitudeInput.trimmingCharacters(in: .whitespaces)),
@@ -1488,7 +1498,7 @@ struct DisplaySectionView: View {
 
             Text("DDC 输入源切换（VCP 0x60）")
                 .font(.caption.weight(.medium))
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], spacing: 6) {
+            DeskBridgeFlowLayout(spacing: 6, lineSpacing: 6) {
                 ForEach(DDCInputSourcePreset.defaults) { preset in
                     DeskBridgeActionButton(
                         preset.name,
@@ -1534,7 +1544,7 @@ struct DisplaySectionView: View {
 
             Divider()
 
-            HStack(spacing: 8) {
+            DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                 DeskBridgeActionButton("开启背光灯", theme: theme, role: .secondary) {
                     state.setDDCPowerMode(0x01, for: display)
                 }
@@ -1547,7 +1557,6 @@ struct DisplaySectionView: View {
                     state.setDDCPowerMode(0x05, for: display)
                 }
                 .controlSize(.small)
-                Spacer()
                 DeskBridgeActionButton("显示出厂重置", theme: theme, role: .secondary) {
                     showDDCFactoryResetAlert = true
                 }

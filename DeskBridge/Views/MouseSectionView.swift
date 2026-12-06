@@ -65,7 +65,7 @@ struct MouseSectionView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 8) {
+                DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                     DeskBridgeStatusBadge(
                         text: state.accessibilityTrusted ? "辅助功能已授权" : "未授予辅助功能权限",
                         tint: state.accessibilityTrusted ? .teal : .orange,
@@ -166,7 +166,7 @@ struct MouseSectionView: View {
                 }
 
                 if pref.smoothScrolling {
-                    HStack(spacing: 8) {
+                    DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                         Text("手感预设")
                             .font(.caption)
                             .foregroundStyle(.secondary)

@@ -2,19 +2,23 @@ import SwiftUI
 
 struct OverviewSectionView: View {
     @Environment(AppState.self) private var state
+    @Environment(\.deskBridgeLayoutMetrics) private var metrics
 
     var body: some View {
         let theme = state.resolvedTheme
+        let columns = Array(
+            repeating: GridItem(.flexible(), spacing: metrics.sectionSpacing, alignment: .top),
+            count: max(1, metrics.overviewColumns)
+        )
 
-        DeskBridgeGlassContainer(theme: theme, spacing: 14) {
-            VStack(alignment: .leading, spacing: 14) {
+        DeskBridgeGlassContainer(theme: theme, spacing: metrics.sectionSpacing) {
+            VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
                 if let release = state.availableRelease {
                     DeskBridgeCard(theme: theme) {
-                        HStack {
+                        DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                             Label("发现 DeskBridge 新版本 \(release.tagName)", systemImage: "arrow.down.circle.fill")
                                 .font(.headline)
                                 .foregroundStyle(.orange)
-                            Spacer()
                             DeskBridgeActionButton("前往更新", theme: theme, role: .primary) {
                                 state.selection = .settings
                             }
@@ -23,12 +27,9 @@ struct OverviewSectionView: View {
                     }
                 }
 
-                HStack(alignment: .top, spacing: 14) {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: metrics.sectionSpacing) {
                     displaySummaryCard(theme: theme)
                     keyboardSummaryCard(theme: theme)
-                }
-
-                HStack(alignment: .top, spacing: 14) {
                     mouseSummaryCard(theme: theme)
                     systemFootprintCard(theme: theme)
                 }
@@ -103,7 +104,7 @@ struct OverviewSectionView: View {
                     .font(.caption)
                     .foregroundStyle(state.shortcutMappingActive ? .green : .secondary)
 
-                HStack(spacing: 8) {
+                DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                     if state.hasRecovery, !state.isRecoveryDeviceOnline {
                         DeskBridgeActionButton("清除离线记录", theme: theme, role: .primary) {
                             state.discardOfflineRecovery()

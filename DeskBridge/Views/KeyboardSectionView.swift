@@ -105,7 +105,7 @@ struct KeyboardSectionView: View {
                         .foregroundStyle(state.activeSingleKeyValidation.errorMessage != nil ? .orange : .secondary)
                 }
 
-                HStack(spacing: 10) {
+                DeskBridgeFlowLayout(spacing: 10, lineSpacing: 8) {
                     if state.hasRecovery, !state.isRecoveryDeviceOnline {
                         DeskBridgeActionButton("清除离线恢复记录", theme: theme, role: .primary) {
                             state.discardOfflineRecovery()
@@ -298,7 +298,7 @@ struct KeyboardSectionView: View {
                 }
 
                 // 辅助功能权限条（与鼠标滚轮模块共用同一权限）
-                HStack(spacing: 8) {
+                DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                     DeskBridgeStatusBadge(
                         text: state.accessibilityTrusted ? "辅助功能已授权" : "未授予辅助功能权限",
                         tint: state.accessibilityTrusted ? .teal : .orange,
@@ -350,16 +350,14 @@ struct KeyboardSectionView: View {
                     Text("常用预设一键导入")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(ShortcutPresetPack.allCases) { pack in
-                                DeskBridgeActionButton(pack.shortTitle, systemImage: "plus.circle", theme: theme, role: .secondary) {
-                                    shortcutAddError = nil
-                                    shortcutListError = nil
-                                    state.importShortcutPresetPack(pack)
-                                }
-                                .controlSize(.small)
+                    DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
+                        ForEach(ShortcutPresetPack.allCases) { pack in
+                            DeskBridgeActionButton(pack.shortTitle, systemImage: "plus.circle", theme: theme, role: .secondary) {
+                                shortcutAddError = nil
+                                shortcutListError = nil
+                                state.importShortcutPresetPack(pack)
                             }
+                            .controlSize(.small)
                         }
                     }
                 }
@@ -505,7 +503,7 @@ struct KeyboardSectionView: View {
                     isExpanded: $excludedAppsExpanded
                 ) {
                     VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
+                        DeskBridgeFlowLayout(spacing: 8, lineSpacing: 8) {
                             DeskBridgeActionButton("跳过常见终端 (Terminal / iTerm2)", theme: theme, role: .secondary) {
                                 state.addCommonTerminalExclusionsForShortcuts()
                             }
@@ -522,8 +520,6 @@ struct KeyboardSectionView: View {
                                 .menuStyle(.borderlessButton)
                                 .fixedSize()
                             }
-
-                            Spacer()
                         }
                         .padding(.top, 4)
 
