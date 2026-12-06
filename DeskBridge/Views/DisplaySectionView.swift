@@ -20,6 +20,8 @@ struct DisplaySectionView: View {
     @State private var miniMaxIntentInput = ""
     @State private var miniMaxSaveBundleID = ""
     @State private var miniMaxSaveAppName = ""
+    @State private var latitudeInput = ""
+    @State private var longitudeInput = ""
 
     var body: some View {
         let theme = state.resolvedTheme
@@ -942,13 +944,28 @@ struct DisplaySectionView: View {
 
                 Divider()
 
+                // 1.5 日照节律与位置校准
+                solarLocationSection(theme: theme)
+
+                Divider()
+
                 // 2. 摄像头环境光感知与模拟原彩
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle("摄像头环境光感知与原彩调节（默认关闭 · 低频单帧快拍）", isOn: Binding(
-                        get: { ambient.enabled },
-                        set: { enabled in Task { await state.setAmbientCameraEnabled(enabled) } }
-                    ))
-                    .font(.subheadline.weight(.medium))
+                    HStack {
+                        Toggle("摄像头环境光感知与原彩调节（默认关闭 · 低频单帧快拍）", isOn: Binding(
+                            get: { ambient.enabled },
+                            set: { enabled in Task { await state.setAmbientCameraEnabled(enabled) } }
+                        ))
+                        .font(.subheadline.weight(.medium))
+                        Spacer()
+                        if ambient.enabled {
+                            DeskBridgeStatusBadge(
+                                text: ambient.calibration != nil ? "已校准顶光" : "未校准顶光",
+                                tint: ambient.calibration != nil ? .green : .orange,
+                                theme: theme
+                            )
+                        }
+                    }
 
                     if let camMsg = state.ambientCameraMessage {
                         Text(camMsg)
@@ -957,7 +974,7 @@ struct DisplaySectionView: View {
                     }
 
                     if ambient.enabled {
-                        HStack(spacing: 12) {
+                        HStack(spacing: 10) {
                             Picker("物理摄像头", selection: Binding(
                                 get: { ambient.preferredCameraUniqueID ?? state.availableCameras.first?.uniqueID ?? "" },
                                 set: { uid in state.updateAmbientCamera { $0.preferredCameraUniqueID = uid.isEmpty ? nil : uid } }
@@ -970,24 +987,58 @@ struct DisplaySectionView: View {
                                     }
                                 }
                             }
-                            .frame(maxWidth: 260)
+                            .frame(maxWidth: 230)
 
-                            Picker("采样间隔", selection: Binding(
-                                get: { ambient.sampleIntervalSeconds },
-                                set: { sec in state.updateAmbientCamera { $0.sampleIntervalSeconds = sec } }
+                            Picker("策略", selection: Binding(
+                                get: { ambient.samplingMode },
+                                set: { mode in state.updateAmbientCamera { $0.samplingMode = mode } }
                             )) {
-                                ForEach([15, 30, 60, 120], id: \.self) { sec in
-                                    Text("每 \(sec) 秒").tag(sec)
+                                ForEach(AmbientSamplingMode.allCases, id: \.self) { mode in
+                                    Text(mode == .adaptiveBackoff ? "智能退避" : "仅手动/唤醒").tag(mode)
                                 }
                             }
-                            .frame(maxWidth: 150)
+                            .frame(maxWidth: 165)
+
+                            if ambient.samplingMode == .adaptiveBackoff {
+                                Picker("基准间隔", selection: Binding(
+                                    get: { ambient.sampleIntervalSeconds },
+                                    set: { sec in state.updateAmbientCamera { $0.sampleIntervalSeconds = sec } }
+                                )) {
+                                    ForEach([30, 60, 120, 300], id: \.self) { sec in
+                                        Text("每 \(sec) 秒").tag(sec)
+                                    }
+                                }
+                                .frame(maxWidth: 130)
+                            }
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 8) {
+                            DeskBridgeActionButton(
+                                state.isCalibratingCamera ? "正在校准顶光..." : "一键校准当前顶光",
+                                systemImage: "scope",
+                                theme: theme,
+                                role: ambient.calibration == nil ? .primary : .secondary
+                            ) {
+                                Task { await state.calibrateAmbientCamera() }
+                            }
+                            .controlSize(.small)
+                            .disabled(state.isCalibratingCamera)
 
                             DeskBridgeActionButton("立即采样一次", theme: theme, role: .secondary) {
                                 state.triggerAmbientSampleOnce()
                             }
                             .controlSize(.small)
+
+                            if ambient.calibration != nil {
+                                Button("清除校准") {
+                                    state.updateAmbientCamera { $0.calibration = nil }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
                         }
-                        .font(.caption)
 
                         HStack(spacing: 16) {
                             Toggle("自动调节显示器亮度", isOn: Binding(
@@ -997,6 +1048,10 @@ struct DisplaySectionView: View {
                             Toggle("模拟原彩比例补偿", isOn: Binding(
                                 get: { ambient.trueToneEnabled },
                                 set: { v in state.updateAmbientCamera { $0.trueToneEnabled = v } }
+                            ))
+                            Toggle("允许偏冷(>6500K)", isOn: Binding(
+                                get: { ambient.allowCoolShiftAbove6500K },
+                                set: { v in state.updateAmbientCamera { $0.allowCoolShiftAbove6500K = v } }
                             ))
                         }
                         .font(.caption)
@@ -1013,7 +1068,8 @@ struct DisplaySectionView: View {
 
                         if let reading = state.latestAmbientReading {
                             Text(String(
-                                format: "最近采样：环境亮度 %.0f%% · 估算环境色温 %.0fK（RGB 比例 %.2f : %.2f : %.2f） · 采样完成已立即释放摄像头",
+                                format: "最近采样（%@）：顶光亮度 %.0f%% · 估算色温 %.0fK（RGB %.2f : %.2f : %.2f）· 仅变化超阈值时 3 秒无感过渡",
+                                reading.isCalibrated ? "已校准" : "未校准",
                                 reading.luma * 100,
                                 reading.estimatedKelvin,
                                 reading.meanR,
@@ -1022,9 +1078,13 @@ struct DisplaySectionView: View {
                             ))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                        } else {
+                            Text("针对低帧率摄像头采用顶部边缘加权与曝光收敛等待，且仅当顶光或房间色温发生明显变化时才平滑调节。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("检测到外接/内置摄像头后，开启可按间隔单帧读取房间亮度与色彩比例自动微调屏幕，拍完即释放不常亮绿灯（已默认屏蔽手机连续互通相机）。")
+                        Text("检测到外接/内置摄像头后，开启可自动采房间顶光并按变化触发平滑微调；默认锁定不超过 6500K 以免屏幕偏冷蓝。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1124,7 +1184,21 @@ struct DisplaySectionView: View {
                     HStack {
                         Label("MiniMax AI 智能调色分析", systemImage: "wand.and.stars")
                             .font(.subheadline.weight(.medium))
+                        DeskBridgeStatusBadge(
+                            text: state.aiContextSummaryText(),
+                            tint: .blue,
+                            theme: theme
+                        )
                         Spacer()
+                        if state.configuration.ambientCamera.aiAnchorByDisplay[display.storageKey] != nil {
+                            DeskBridgeStatusBadge(text: "AI 锚点跟踪中", tint: .purple, theme: theme)
+                            Button("清除锚点") {
+                                state.clearAIAnchor(for: display)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
                         DeskBridgeStatusBadge(
                             text: state.miniMaxAPIKeyConfigured ? "Key 已存 Keychain" : "未配置 Key",
                             tint: state.miniMaxAPIKeyConfigured ? .green : .secondary,
@@ -1214,6 +1288,118 @@ struct DisplaySectionView: View {
         .onAppear {
             state.refreshAvailableCameras()
             state.refreshRunningApps()
+            state.refreshSolarSchedule()
+            latitudeInput = String(format: "%.4f", state.configuration.solarLocation.latitude)
+            longitudeInput = String(format: "%.4f", state.configuration.solarLocation.longitude)
+        }
+    }
+
+    @ViewBuilder
+    private func solarLocationSection(theme: ResolvedTheme) -> some View {
+        let solar = state.configuration.solarLocation
+        let sched = state.solarSchedule
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Toggle("基于所在地日出/天黑曲线护眼", isOn: Binding(
+                    get: { solar.enabled },
+                    set: { enabled in state.updateSolarLocation { $0.enabled = enabled } }
+                ))
+                .font(.subheadline.weight(.medium))
+                Spacer()
+                if solar.enabled {
+                    DeskBridgeStatusBadge(
+                        text: "\(sched.cityName) · \(sched.phase.title)",
+                        tint: sched.nightBlend > 0.1 ? .orange : .teal,
+                        theme: theme
+                    )
+                }
+            }
+
+            if solar.enabled {
+                HStack(spacing: 8) {
+                    Menu("预设城市：\(solar.cityName)") {
+                        ForEach(SolarCityPreset.chinaPresets) { city in
+                            Button("\(city.name)（\(String(format: "%.2f°, %.2f°", city.latitude, city.longitude))）") {
+                                state.updateSolarLocation {
+                                    $0.cityName = city.name
+                                    $0.latitude = city.latitude
+                                    $0.longitude = city.longitude
+                                }
+                                latitudeInput = String(format: "%.4f", city.latitude)
+                                longitudeInput = String(format: "%.4f", city.longitude)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+
+                    Text("纬度")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("34.7466", text: $latitudeInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+
+                    Text("经度")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("113.6253", text: $longitudeInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 84)
+
+                    DeskBridgeActionButton("应用坐标", theme: theme, role: .secondary) {
+                        if let lat = Double(latitudeInput.trimmingCharacters(in: .whitespaces)),
+                           let lon = Double(longitudeInput.trimmingCharacters(in: .whitespaces)),
+                           (-89.5...89.5).contains(lat), (-180...180).contains(lon) {
+                            state.updateSolarLocation {
+                                $0.latitude = lat
+                                $0.longitude = lon
+                                $0.cityName = "自定义坐标"
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+
+                    DeskBridgeActionButton(
+                        state.isDetectingLocation ? "定位中..." : "自动获取当前位置",
+                        systemImage: "location",
+                        theme: theme,
+                        role: .secondary
+                    ) {
+                        Task {
+                            await state.detectCurrentLocation()
+                            latitudeInput = String(format: "%.4f", state.configuration.solarLocation.latitude)
+                            longitudeInput = String(format: "%.4f", state.configuration.solarLocation.longitude)
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(state.isDetectingLocation)
+                }
+
+                DebouncedDisplaySlider(
+                    externalValue: solar.nightTargetKelvin,
+                    range: 3400...6000,
+                    step: 100,
+                    title: "天黑目标色温",
+                    titleWidth: 88,
+                    formatText: { "\(Int($0.rounded())) K" },
+                    onCommit: { v in state.updateSolarLocation { $0.nightTargetKelvin = v } }
+                )
+
+                Text("\(sched.summaryText) · 太阳高度角 \(String(format: "%.1f°", sched.solarElevationDegrees))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if let locMsg = state.locationStatusMessage {
+                    Text(locMsg)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Text("未开启日照参考时，仅按手动调色、定时护眼或摄像头实时采样控制色彩。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 

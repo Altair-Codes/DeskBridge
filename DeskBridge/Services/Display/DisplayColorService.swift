@@ -5,6 +5,9 @@ import Foundation
 final class DisplayColorService {
     private var modifiedDisplays = Set<CGDirectDisplayID>()
     private var savedICCURLBeforeAppRule: [CGDirectDisplayID: URL] = [:]
+    private var baselineVCGTByDisplay: [CGDirectDisplayID: GammaLUT] = [:]
+    private var currentLogicalLUTByDisplay: [CGDirectDisplayID: GammaLUT] = [:]
+    private var rampTimers: [CGDirectDisplayID: DispatchSourceTimer] = [:]
 
     func availableProfiles(for displayID: CGDirectDisplayID) -> [ColorProfileOption] {
         Self.enumerateAvailableProfiles(for: displayID)
@@ -17,11 +20,15 @@ final class DisplayColorService {
             }
             let targetURL = URL(fileURLWithPath: targetPath)
             if Self.currentProfileURL(for: displayID)?.standardizedFileURL.path != targetURL.standardizedFileURL.path {
-                _ = setProfile(url: targetURL, for: displayID)
+                if setProfile(url: targetURL, for: displayID) {
+                    invalidateBaselineCache(for: displayID)
+                }
             }
         } else if let originalURL = savedICCURLBeforeAppRule.removeValue(forKey: displayID) {
             if Self.currentProfileURL(for: displayID)?.standardizedFileURL.path != originalURL.standardizedFileURL.path {
-                _ = setProfile(url: originalURL, for: displayID)
+                if setProfile(url: originalURL, for: displayID) {
+                    invalidateBaselineCache(for: displayID)
+                }
             }
         }
     }
@@ -106,7 +113,11 @@ final class DisplayColorService {
         let deviceClass = kColorSyncDisplayDeviceClass.takeUnretainedValue()
         let profileKey = kColorSyncDeviceDefaultProfileID.takeUnretainedValue()
         let info: [CFString: Any] = [profileKey: url as CFURL]
-        return ColorSyncDeviceSetCustomProfiles(deviceClass, uuid, info as CFDictionary)
+        let ok = ColorSyncDeviceSetCustomProfiles(deviceClass, uuid, info as CFDictionary)
+        if ok {
+            invalidateBaselineCache(for: displayID)
+        }
+        return ok
     }
 
     @discardableResult
@@ -115,7 +126,18 @@ final class DisplayColorService {
         let deviceClass = kColorSyncDisplayDeviceClass.takeUnretainedValue()
         let profileKey = kColorSyncDeviceDefaultProfileID.takeUnretainedValue()
         let info: [CFString: Any] = [profileKey: kCFNull as Any]
-        return ColorSyncDeviceSetCustomProfiles(deviceClass, uuid, info as CFDictionary)
+        let ok = ColorSyncDeviceSetCustomProfiles(deviceClass, uuid, info as CFDictionary)
+        if ok {
+            invalidateBaselineCache(for: displayID)
+        }
+        return ok
+    }
+
+    func invalidateBaselineCache(for displayID: CGDirectDisplayID) {
+        cancelRamp(for: displayID)
+        baselineVCGTByDisplay.removeValue(forKey: displayID)
+        currentLogicalLUTByDisplay.removeValue(forKey: displayID)
+        modifiedDisplays.remove(displayID)
     }
 
     func applySoftwareAdjustments(
@@ -133,34 +155,125 @@ final class DisplayColorService {
             gamma: effectiveGamma,
             kelvin: effectiveKelvin
         )
-        applyGammaLUT(lut, to: displayID)
+        applyLogicalLUT(lut, to: displayID, transitionDuration: 0)
     }
 
-    func applyEffectiveColorOutput(_ output: EffectiveColorOutput, to displayID: CGDirectDisplayID) {
-        applyGammaLUT(output.buildLUT(entries: 256), to: displayID)
+    func applyEffectiveColorOutput(
+        _ output: EffectiveColorOutput,
+        to displayID: CGDirectDisplayID,
+        transitionDuration: TimeInterval = 0
+    ) {
+        applyLogicalLUT(output.buildLUT(entries: 256), to: displayID, transitionDuration: transitionDuration)
     }
 
-    private func applyGammaLUT(_ lut: GammaLUT, to displayID: CGDirectDisplayID) {
-        if lut.isIdentity {
+    private func applyLogicalLUT(
+        _ targetLUT: GammaLUT,
+        to displayID: CGDirectDisplayID,
+        transitionDuration: TimeInterval
+    ) {
+        cancelRamp(for: displayID)
+        let baseline = captureBaselineVCGTIfNeeded(for: displayID)
+        let startLUT = currentLogicalLUTByDisplay[displayID] ?? GammaLUT.identity(entries: targetLUT.red.count)
+
+        if transitionDuration <= 0.05 || startLUT == targetLUT {
+            writeComposedLUT(targetLUT, over: baseline, to: displayID)
+            return
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let duration = min(max(transitionDuration, 0.2), 6.0)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(40), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let elapsed = CFAbsoluteTimeGetCurrent() - startTime
+            let progress = min(max(elapsed / duration, 0.0), 1.0)
+            let frameLUT = GammaLUT.interpolated(from: startLUT, to: targetLUT, progress: progress)
+            self.writeComposedLUT(frameLUT, over: baseline, to: displayID)
+            if progress >= 1.0 {
+                self.cancelRamp(for: displayID)
+            }
+        }
+        rampTimers[displayID] = timer
+        timer.resume()
+    }
+
+    private func writeComposedLUT(_ logicalLUT: GammaLUT, over baseline: GammaLUT, to displayID: CGDirectDisplayID) {
+        if logicalLUT.isIdentity {
+            currentLogicalLUTByDisplay.removeValue(forKey: displayID)
             if modifiedDisplays.remove(displayID) != nil {
-                var red = lut.red
-                var green = lut.green
-                var blue = lut.blue
+                var red = baseline.red
+                var green = baseline.green
+                var blue = baseline.blue
                 _ = CGSetDisplayTransferByTable(displayID, UInt32(red.count), &red, &green, &blue)
             }
             return
         }
 
-        var red = lut.red
-        var green = lut.green
-        var blue = lut.blue
+        let composed = logicalLUT.composed(over: baseline)
+        var red = composed.red
+        var green = composed.green
+        var blue = composed.blue
         let err = CGSetDisplayTransferByTable(displayID, UInt32(red.count), &red, &green, &blue)
         if err == .success {
             modifiedDisplays.insert(displayID)
+            currentLogicalLUTByDisplay[displayID] = logicalLUT
+        }
+    }
+
+    private func captureBaselineVCGTIfNeeded(for displayID: CGDirectDisplayID) -> GammaLUT {
+        if let cached = baselineVCGTByDisplay[displayID] {
+            return cached
+        }
+        // 若当前屏已被 DeskBridge 修改，不再重复捕获被修改过的表作为基线
+        if modifiedDisplays.contains(displayID) {
+            return GammaLUT.identity(entries: 256)
+        }
+        let capacity = max(256, min(Int(CGDisplayGammaTableCapacity(displayID)), 4096))
+        var red = [CGGammaValue](repeating: 0, count: capacity)
+        var green = [CGGammaValue](repeating: 0, count: capacity)
+        var blue = [CGGammaValue](repeating: 0, count: capacity)
+        var sampleCount: UInt32 = 0
+        let err = CGGetDisplayTransferByTable(displayID, UInt32(capacity), &red, &green, &blue, &sampleCount)
+        let count = Int(sampleCount)
+        guard err == .success, count >= 2, count <= capacity else {
+            let fallback = GammaLUT.identity(entries: 256)
+            baselineVCGTByDisplay[displayID] = fallback
+            return fallback
+        }
+
+        let rSlice = Array(red.prefix(count))
+        let gSlice = Array(green.prefix(count))
+        let bSlice = Array(blue.prefix(count))
+        let denom = Float(count - 1)
+        var isLinear = true
+        for i in 0..<count {
+            let expected = Float(i) / denom
+            if abs(rSlice[i] - expected) > 0.004
+                || abs(gSlice[i] - expected) > 0.004
+                || abs(bSlice[i] - expected) > 0.004 {
+                isLinear = false
+                break
+            }
+        }
+
+        let baseline = GammaLUT(red: rSlice, green: gSlice, blue: bSlice, isIdentity: isLinear)
+        baselineVCGTByDisplay[displayID] = baseline
+        return baseline
+    }
+
+    private func cancelRamp(for displayID: CGDirectDisplayID) {
+        if let timer = rampTimers.removeValue(forKey: displayID) {
+            timer.cancel()
         }
     }
 
     func restoreAllColorAdjustments() {
+        for displayID in Array(rampTimers.keys) {
+            cancelRamp(for: displayID)
+        }
+        currentLogicalLUTByDisplay.removeAll()
+        baselineVCGTByDisplay.removeAll()
         restoreAllAppICCProfiles()
         guard !modifiedDisplays.isEmpty else { return }
         modifiedDisplays.removeAll()

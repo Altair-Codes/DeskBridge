@@ -13,6 +13,7 @@ final class MouseScrollController {
         var smoothState = SmoothScrollState()
         var timerRunning = false
         var lastTickTime: CFAbsoluteTime = 0
+        var activeFlagsRaw: UInt64 = 0
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: SharedState(preference: MouseScrollPreference()))
@@ -175,18 +176,24 @@ final class MouseScrollController {
         }
 
         let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
-        // 触控板连续手势直接无锁放行，零锁竞争、零 CPU 开销。
-        if isContinuous {
+        let scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+        let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+        // 仅跳过触控板与 Magic Mouse 的原生手势；无相位标志的高精度连续外接鼠标仍可接管。
+        if isContinuous && (scrollPhase != 0 || momentumPhase != 0) {
             return Unmanaged.passUnretained(event)
         }
 
         let deltaY = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
         let deltaX = event.getDoubleValueField(.scrollWheelEventDeltaAxis2)
-        if deltaX == 0 && deltaY == 0 {
+        let pointDeltaY = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+        let pointDeltaX = event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2)
+        if deltaX == 0 && deltaY == 0 && pointDeltaX == 0 && pointDeltaY == 0 {
             return Unmanaged.passUnretained(event)
         }
 
         let isShift = event.flags.contains(.maskShift)
+        let isZoomModifier = event.flags.contains(.maskCommand) || event.flags.contains(.maskControl)
+        let preservedFlagsRaw = event.flags.rawValue
 
         enum Action {
             case passthrough
@@ -200,7 +207,12 @@ final class MouseScrollController {
                 deltaX: deltaX,
                 isContinuous: isContinuous,
                 isShiftPressed: isShift,
-                frontmostBundleID: state.frontmostBundleID
+                frontmostBundleID: state.frontmostBundleID,
+                scrollPhase: scrollPhase,
+                momentumPhase: momentumPhase,
+                pointDeltaX: pointDeltaX,
+                pointDeltaY: pointDeltaY,
+                isZoomModifierPressed: isZoomModifier
             )
             let decision = MouseScrollEngine.decide(input: input, preference: state.preference)
             switch decision {
@@ -209,6 +221,7 @@ final class MouseScrollController {
             case .direct(let dx, let dy):
                 return .direct(dx: dx, dy: dy)
             case .smoothImpulse(let dx, let dy):
+                state.activeFlagsRaw = preservedFlagsRaw
                 state.smoothState.addImpulse(dx: dx, dy: dy)
                 if !state.timerRunning {
                     state.timerRunning = true
@@ -272,28 +285,33 @@ final class MouseScrollController {
     private func stepSmoothAnimation() {
         autoreleasepool {
             let now = CFAbsoluteTimeGetCurrent()
-            let (stepResult, shouldCancelTimer): (SmoothScrollStep, Bool) = lock.withLock { state in
+            let (stepResult, shouldCancelTimer, flagsRaw): (SmoothScrollStep, Bool, UInt64) = lock.withLock { state in
                 let dt = min(max(now - state.lastTickTime, 0.002), 0.05)
                 state.lastTickTime = now
                 let result = state.smoothState.step(dt: dt, durationMs: state.preference.smoothDurationMs)
                 if result.isFinished {
                     state.timerRunning = false
-                    return (result, true)
+                    return (result, true, state.activeFlagsRaw)
                 }
-                return (result, false)
+                return (result, false, state.activeFlagsRaw)
             }
 
-            if abs(stepResult.dx) >= 0.05 || abs(stepResult.dy) >= 0.05 {
+            if stepResult.emitIntX != 0 || stepResult.emitIntY != 0 || abs(stepResult.dx) >= 0.05 || abs(stepResult.dy) >= 0.05 {
                 if let synthetic = CGEvent(
                     scrollWheelEvent2Source: nil,
                     units: .pixel,
                     wheelCount: 2,
-                    wheel1: Int32(stepResult.dy.rounded()),
-                    wheel2: Int32(stepResult.dx.rounded()),
+                    wheel1: stepResult.emitIntY,
+                    wheel2: stepResult.emitIntX,
                     wheel3: 0
                 ) {
+                    if flagsRaw != 0 {
+                        synthetic.flags = CGEventFlags(rawValue: flagsRaw)
+                    }
                     synthetic.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: stepResult.dy)
                     synthetic.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: stepResult.dx)
+                    synthetic.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: stepResult.dy / 10.0)
+                    synthetic.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: stepResult.dx / 10.0)
                     synthetic.setIntegerValueField(.eventSourceUserData, value: Self.syntheticMarker)
                     synthetic.post(tap: .cgSessionEventTap)
                 }

@@ -24,6 +24,68 @@ public struct GammaLUT: Equatable, Sendable {
         self.blue = blue
         self.isIdentity = isIdentity
     }
+
+    public static func identity(entries: Int = 256) -> GammaLUT {
+        let count = max(2, entries)
+        if count == 256 {
+            return GammaLUT(red: ColorTemperatureMath.linear256, green: ColorTemperatureMath.linear256, blue: ColorTemperatureMath.linear256, isIdentity: true)
+        }
+        let linear = (0..<count).map { Float($0) / Float(count - 1) }
+        return GammaLUT(red: linear, green: linear, blue: linear, isIdentity: true)
+    }
+
+    /// 将当前调色 LUT 复合叠乘在显示器原生 `vcgt` 基线曲线之上，避免覆盖 ColorSync 校色表。
+    public func composed(over baseline: GammaLUT) -> GammaLUT {
+        if baseline.isIdentity { return self }
+        if isIdentity { return baseline }
+        let count = red.count
+        guard count == green.count, count == blue.count, count >= 2 else { return self }
+
+        func sample(_ table: [Float], at normalized: Float) -> Float {
+            guard table.count >= 2 else { return normalized }
+            let clamped = min(max(normalized, 0.0), 1.0)
+            let scaled = clamped * Float(table.count - 1)
+            let lo = Int(scaled)
+            let hi = min(lo + 1, table.count - 1)
+            let frac = scaled - Float(lo)
+            let value = table[lo] + (table[hi] - table[lo]) * frac
+            return min(max(value, 0.0), 1.0)
+        }
+
+        var outR = [Float](repeating: 0, count: count)
+        var outG = [Float](repeating: 0, count: count)
+        var outB = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            outR[i] = sample(baseline.red, at: red[i])
+            outG[i] = sample(baseline.green, at: green[i])
+            outB[i] = sample(baseline.blue, at: blue[i])
+        }
+        return GammaLUT(red: outR, green: outG, blue: outB, isIdentity: false)
+    }
+
+    /// 按 smoothstep 缓动进度在两条逻辑 LUT 之间平滑插值，消除自动调色突变。
+    public static func interpolated(from start: GammaLUT, to target: GammaLUT, progress rawProgress: Double) -> GammaLUT {
+        let p = min(max(rawProgress, 0.0), 1.0)
+        if p <= 0.0 { return start }
+        if p >= 1.0 { return target }
+        let count = min(start.red.count, target.red.count)
+        guard count >= 2,
+              start.green.count >= count, start.blue.count >= count,
+              target.green.count >= count, target.blue.count >= count else {
+            return target
+        }
+
+        let t = Float(p * p * (3.0 - 2.0 * p))
+        var outR = [Float](repeating: 0, count: count)
+        var outG = [Float](repeating: 0, count: count)
+        var outB = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            outR[i] = min(max(start.red[i] + (target.red[i] - start.red[i]) * t, 0.0), 1.0)
+            outG[i] = min(max(start.green[i] + (target.green[i] - start.green[i]) * t, 0.0), 1.0)
+            outB[i] = min(max(start.blue[i] + (target.blue[i] - start.blue[i]) * t, 0.0), 1.0)
+        }
+        return GammaLUT(red: outR, green: outG, blue: outB, isIdentity: start.isIdentity && target.isIdentity)
+    }
 }
 
 public enum ColorTemperatureMath {
@@ -32,22 +94,36 @@ public enum ColorTemperatureMath {
     public static let neutralKelvin: Double = 6500
     public static let minSoftwareBrightness: Double = 0.15
 
-    private static let neutralBaseline = rawTannerRGB(kelvin: neutralKelvin)
-    private static let linear256: [Float] = (0..<256).map { Float($0) / 255.0 }
+    fileprivate static let linear256: [Float] = (0..<256).map { Float($0) / 255.0 }
+    private static let neutralLinearRGB = rawLinearIlluminantRGB(kelvin: neutralKelvin)
 
+    /// 基于 CIE 1931 日光/普朗克轨迹 + Bradford 色适应空间计算白点传输增益：
+    /// - 6500K 严格输出 `(1.0, 1.0, 1.0)`；
+    /// - 在线性光域按最大通道归一化后再转回显示输出编码域，消除旧版 Tanner 公式的偏冷断层与通道过衰减。
     public static func rgbGain(forKelvin rawKelvin: Double) -> RGBGain {
         let kelvin = min(max(rawKelvin, minKelvin), maxKelvin)
         if abs(kelvin - neutralKelvin) < 25 {
             return RGBGain(red: 1.0, green: 1.0, blue: 1.0)
         }
-        let target = rawTannerRGB(kelvin: kelvin)
-        let baseline = neutralBaseline
-        let r = target.red / baseline.red
-        let g = target.green / baseline.green
-        let b = target.blue / baseline.blue
-        let peak = max(r, max(g, b))
+        let target = rawLinearIlluminantRGB(kelvin: kelvin)
+        let base = neutralLinearRGB
+        let relR = max(target.red / max(base.red, 1e-4), 0.02)
+        let relG = max(target.green / max(base.green, 1e-4), 0.02)
+        let relB = max(target.blue / max(base.blue, 1e-4), 0.02)
+        let peak = max(relR, max(relG, relB))
         guard peak > 0 else { return RGBGain(red: 1.0, green: 1.0, blue: 1.0) }
-        return RGBGain(red: r / peak, green: g / peak, blue: b / peak)
+
+        let normR = relR / peak
+        let normG = relG / peak
+        let normB = relB / peak
+
+        // CGSetDisplayTransferByTable 处于编码传输域，按 1/2.2 折算使实际发射光比例精准对齐物理白点
+        let invDisplayGamma = 1.0 / 2.2
+        return RGBGain(
+            red: min(max(pow(normR, invDisplayGamma), 0.15), 1.0),
+            green: min(max(pow(normG, invDisplayGamma), 0.15), 1.0),
+            blue: min(max(pow(normB, invDisplayGamma), 0.15), 1.0)
+        )
     }
 
     public static func buildGammaLUT(
@@ -168,31 +244,69 @@ public enum ColorTemperatureMath {
         return GammaLUT(red: red, green: green, blue: blue, isIdentity: false)
     }
 
-    private static func rawTannerRGB(kelvin: Double) -> RGBGain {
-        let temp = kelvin / 100.0
-        let red: Double
-        let green: Double
-        let blue: Double
-
-        if temp <= 66.0 {
-            red = 255.0
-            green = 99.4708025861 * log(temp) - 161.1195681661
-            if temp <= 19.0 {
-                blue = 0.0
-            } else {
-                blue = 138.5177312231 * log(temp - 10.0) - 305.0447927307
-            }
+    private static func rawLinearIlluminantRGB(kelvin: Double) -> RGBGain {
+        let t = min(max(kelvin, minKelvin), maxKelvin)
+        let xy: (x: Double, y: Double)
+        if t <= 3800.0 {
+            xy = planckianChromaticity(kelvin: t)
+        } else if t >= 4200.0 {
+            xy = daylightChromaticity(kelvin: t)
         } else {
-            red = 329.698727446 * pow(temp - 60.0, -0.1332047592)
-            green = 288.1221695283 * pow(temp - 60.0, -0.0755148492)
-            blue = 255.0
+            let p = planckianChromaticity(kelvin: t)
+            let d = daylightChromaticity(kelvin: t)
+            let alpha = (t - 3800.0) / 400.0
+            let w = alpha * alpha * (3.0 - 2.0 * alpha)
+            xy = (p.x + (d.x - p.x) * w, p.y + (d.y - p.y) * w)
         }
 
-        return RGBGain(
-            red: min(max(red / 255.0, 0.01), 1.0),
-            green: min(max(green / 255.0, 0.01), 1.0),
-            blue: min(max(blue / 255.0, 0.01), 1.0)
-        )
+        let safeY = max(xy.y, 0.05)
+        let capX = xy.x / safeY
+        let capY = 1.0
+        let capZ = (1.0 - xy.x - safeY) / safeY
+
+        // Bradford 锥体响应矩阵对 D65 -> 目标白点进行色适应后转入线性 sRGB
+        let lmsD65 = bradfordLMS(x: 0.95047, y: 1.00000, z: 1.08883)
+        let lmsTarget = bradfordLMS(x: capX, y: capY, z: capZ)
+
+        // 先直接计算目标白点对应的线性 sRGB 发射比例（再由 Bradford 比率温和约束避免极端高色温越界）
+        let rLin = 3.2404542 * capX - 1.5371385 * capY - 0.4985314 * capZ
+        let gLin = -0.9692660 * capX + 1.8760108 * capY + 0.0415560 * capZ
+        let bLin = 0.0556434 * capX - 0.2040259 * capY + 1.0572252 * capZ
+
+        // 结合 Bradford 通道稳定化系数保证全区间平滑非负
+        let stabR = max(lmsTarget.l / max(lmsD65.l, 1e-4), 0.1)
+        let stabG = max(lmsTarget.m / max(lmsD65.m, 1e-4), 0.1)
+        let stabB = max(lmsTarget.s / max(lmsD65.s, 1e-4), 0.1)
+        let mixedR = max(0.85 * max(rLin, 0.02) + 0.15 * stabR, 0.02)
+        let mixedG = max(0.85 * max(gLin, 0.02) + 0.15 * stabG, 0.02)
+        let mixedB = max(0.85 * max(bLin, 0.02) + 0.15 * stabB, 0.02)
+        return RGBGain(red: mixedR, green: mixedG, blue: mixedB)
+    }
+
+    private static func bradfordLMS(x: Double, y: Double, z: Double) -> (l: Double, m: Double, s: Double) {
+        let l = 0.8951000 * x + 0.2664000 * y - 0.1614000 * z
+        let m = -0.7502000 * x + 1.7135000 * y + 0.0367000 * z
+        let s = 0.0389000 * x - 0.0685000 * y + 1.0296000 * z
+        return (l, m, s)
+    }
+
+    private static func daylightChromaticity(kelvin: Double) -> (x: Double, y: Double) {
+        let t = max(kelvin, 4000.0)
+        let x: Double
+        if t <= 7000.0 {
+            x = -4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063
+        } else {
+            x = -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040
+        }
+        let y = -3.000 * x * x + 2.870 * x - 0.275
+        return (x, y)
+    }
+
+    private static func planckianChromaticity(kelvin: Double) -> (x: Double, y: Double) {
+        let t = min(max(kelvin, 1667.0), 4000.0)
+        let x = -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910
+        let y = -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
+        return (x, y)
     }
 }
 

@@ -55,6 +55,8 @@ final class AppState {
 
     // 鼠标滚轮状态
     var accessibilityTrusted = MouseScrollController.hasAccessibilityPermission()
+    var signingStatus = CodeSigningDiagnostics.inspectCurrentProcess()
+    var conflictingScrollApps = CodeSigningDiagnostics.detectConflictingScrollApps()
     var mouseScrollActive = false
     var mouseMessage: String?
     var runningApps: [(name: String, bundleID: String)] = []
@@ -67,7 +69,11 @@ final class AppState {
     var availableRelease: ReleaseInfo?
     var stagedUpdateAppURL: URL?
 
-    // 护眼 / 摄像头原彩 / 按 App 调色 / 专业 DDC / MiniMax 状态
+    // 护眼 / 日照定位 / 摄像头原彩 / 按 App 调色 / 专业 DDC / MiniMax 状态
+    var solarSchedule: SolarDaySchedule = SolarLightingEngine.schedule(location: SolarLocationPreference())
+    var isDetectingLocation = false
+    var locationStatusMessage: String?
+    var isCalibratingCamera = false
     var latestAmbientReading: AmbientLightReading?
     var availableCameras: [CameraDeviceInfo] = []
     var ambientCameraMessage: String?
@@ -88,6 +94,7 @@ final class AppState {
     private let store: ConfigurationStore
     private var configurationWritable = true
     private var wakeObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
 
     @ObservationIgnored private var deviceManager: KeyboardDeviceManager?
     @ObservationIgnored private var displayManager: DisplayManager?
@@ -96,6 +103,8 @@ final class AppState {
     @ObservationIgnored private let updater = AppUpdater()
     @ObservationIgnored private let hiDPIConfirmationPanel = HiDPIConfirmationPanelController()
     @ObservationIgnored private let ambientCameraService = AmbientLightCameraService()
+    @ObservationIgnored private let locationGeoService = LocationGeoService()
+    @ObservationIgnored private var ambientHysteresis = AmbientHysteresisState()
     @ObservationIgnored private var appColorController: AppColorProfileController?
     @ObservationIgnored private var eyeCareTimer: Timer?
     @ObservationIgnored private var keyboardAutoApplyTask: Task<Void, Never>?
@@ -125,6 +134,7 @@ final class AppState {
 
         showingOnboarding = !configuration.onboardingComplete
         refreshRecoveryState()
+        solarSchedule = SolarLightingEngine.schedule(location: configuration.solarLocation)
 
         deviceManager = KeyboardDeviceManager { [weak self] in
             Task { @MainActor in
@@ -153,10 +163,22 @@ final class AppState {
             Task { @MainActor in
                 guard let self else { return }
                 self.autoApplyBlockedDevice = nil
+                self.refreshSolarSchedule()
                 self.refreshAll()
                 if self.configuration.singleKeyMappingEnabled {
                     self.scheduleRememberedKeyboardAutoApply()
                 }
+            }
+        }
+
+        becomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshAccessibilityPermission()
+                self?.refreshSolarSchedule()
             }
         }
 
@@ -915,6 +937,8 @@ final class AppState {
         if trusted != accessibilityTrusted {
             accessibilityTrusted = trusted
         }
+        signingStatus = CodeSigningDiagnostics.inspectCurrentProcess()
+        conflictingScrollApps = CodeSigningDiagnostics.detectConflictingScrollApps()
         syncMouseController()
         syncShortcutController()
     }
@@ -926,6 +950,31 @@ final class AppState {
 
     func openAccessibilitySettings() {
         MouseScrollController.openAccessibilitySettings()
+    }
+
+    /// 使用 macOS 官方 `tccutil reset` 清除可能因签名变更失效的本应用辅助功能记录，并打开系统设置重新勾选。
+    func resetAccessibilityPermissionRecord() {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.songh.deskbridge"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "Accessibility", bundleID]
+        try? process.run()
+        process.waitUntilExit()
+        mouseMessage = "已清除旧辅助功能记录。请在打开的系统设置中重新勾选 DeskBridge，然后点击「重启 DeskBridge」。"
+        openAccessibilitySettings()
+        refreshAccessibilityPermission()
+    }
+
+    func relaunchApplication() {
+        guard prepareForTermination() else { return }
+        let appURL = Bundle.main.bundleURL
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, _ in
+            Task { @MainActor in
+                NSApp.terminate(nil)
+            }
+        }
     }
 
     func refreshRunningApps() {
@@ -988,13 +1037,30 @@ final class AppState {
         }
     }
 
-    func setBrightness(_ value: Double, for display: DisplayInfo) {
+    func setBrightness(_ value: Double, for display: DisplayInfo, isAutomatic: Bool = false) {
         guard let displayManager else { return }
         let currentPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
         let updatedPref = displayManager.setBrightness(value, for: display, preference: currentPref, commit: true)
         if let idx = displays.firstIndex(where: { $0.id == display.id }),
            abs(displays[idx].brightness - value) > 0.0005 {
             displays[idx].brightness = value
+        }
+        if !isAutomatic,
+           configuration.ambientCamera.enabled,
+           configuration.ambientCamera.autoBrightnessEnabled,
+           let reading = ambientHysteresis.committedReading ?? latestAmbientReading {
+            let anchor = configuration.ambientCamera.aiAnchorByDisplay[display.storageKey]
+            let baselineTarget = AmbientAdaptationMath.recommendedBrightness(
+                luma: reading.luma,
+                currentBrightness: value,
+                sensitivity: configuration.ambientCamera.brightnessSensitivity,
+                deadband: 0.0,
+                manualBias: 0.0,
+                aiAnchor: anchor
+            )
+            let bias = min(max(value - baselineTarget, -0.30), 0.30)
+            configuration.ambientCamera.manualBrightnessBiasByDisplay[display.storageKey] = bias
+            scheduleSaveConfiguration()
         }
         if updatedPref != currentPref {
             configuration.displayPreferences[display.storageKey] = updatedPref
@@ -1412,6 +1478,8 @@ final class AppState {
         pref.gammaAdjust = 1.0
         pref.imageAdjustment = ImageAdjustmentPreference()
         configuration.displayPreferences[display.storageKey] = pref
+        configuration.ambientCamera.aiAnchorByDisplay.removeValue(forKey: display.storageKey)
+        configuration.ambientCamera.manualBrightnessBiasByDisplay.removeValue(forKey: display.storageKey)
         saveConfiguration()
 
         if let idx = displays.firstIndex(where: { $0.id == display.id }) {
@@ -1424,13 +1492,46 @@ final class AppState {
         loadColorProfilesIfNeeded(for: display.id, force: true)
     }
 
-    // MARK: - 定时护眼 · 摄像头原彩 · 按 App 调色 · 高级 DDC · MiniMax AI
+    // MARK: - 定时护眼 · 日照定位 · 摄像头原彩 · 按 App 调色 · 高级 DDC · MiniMax AI
+
+    func refreshSolarSchedule() {
+        solarSchedule = SolarLightingEngine.schedule(location: configuration.solarLocation)
+    }
+
+    func updateSolarLocation(_ mutate: (inout SolarLocationPreference) -> Void) {
+        mutate(&configuration.solarLocation)
+        refreshSolarSchedule()
+        saveConfiguration()
+        syncEyeCareTimer()
+        recomputeAllDisplayColors(animated: true)
+    }
+
+    func detectCurrentLocation() async {
+        guard !isDetectingLocation else { return }
+        isDetectingLocation = true
+        locationStatusMessage = nil
+        defer { isDetectingLocation = false }
+
+        do {
+            let detected = try await locationGeoService.detectCurrentLocation()
+            configuration.solarLocation.cityName = detected.cityName
+            configuration.solarLocation.latitude = detected.latitude
+            configuration.solarLocation.longitude = detected.longitude
+            configuration.solarLocation.lastAutoLocatedAt = Date()
+            refreshSolarSchedule()
+            saveConfiguration()
+            recomputeAllDisplayColors(animated: true)
+            locationStatusMessage = "已通过\(detected.sourceLabel)校准为「\(detected.cityName)」（\(String(format: "%.2f°, %.2f°", detected.latitude, detected.longitude))）。"
+        } catch {
+            locationStatusMessage = error.localizedDescription
+        }
+    }
 
     func updateEyeCare(_ mutate: (inout EyeCareSchedulePreference) -> Void) {
         mutate(&configuration.eyeCare)
         saveConfiguration()
         syncEyeCareTimer()
-        recomputeAllDisplayColors()
+        recomputeAllDisplayColors(animated: true)
     }
 
     func refreshAvailableCameras() {
@@ -1444,39 +1545,114 @@ final class AppState {
             refreshAvailableCameras()
             guard granted else {
                 configuration.ambientCamera.enabled = false
+                latestAmbientReading = nil
+                ambientHysteresis.reset()
                 saveConfiguration()
                 ambientCameraMessage = AmbientCameraError.permissionDenied.localizedDescription
                 syncAmbientCameraService()
+                recomputeAllDisplayColors(animated: true)
                 return
             }
             if availableCameras.isEmpty {
                 configuration.ambientCamera.enabled = false
+                latestAmbientReading = nil
+                ambientHysteresis.reset()
                 saveConfiguration()
                 ambientCameraMessage = AmbientCameraError.noPhysicalCamera.localizedDescription
                 syncAmbientCameraService()
+                recomputeAllDisplayColors(animated: true)
                 return
             }
+        } else {
+            latestAmbientReading = nil
+            ambientHysteresis.reset()
         }
         configuration.ambientCamera.enabled = enabled
         saveConfiguration()
         syncAmbientCameraService()
-        recomputeAllDisplayColors()
+        recomputeAllDisplayColors(animated: true)
     }
 
     func updateAmbientCamera(_ mutate: (inout AmbientCameraPreference) -> Void) {
         mutate(&configuration.ambientCamera)
         saveConfiguration()
         syncAmbientCameraService()
-        recomputeAllDisplayColors()
+        recomputeAllDisplayColors(animated: true)
     }
 
     func triggerAmbientSampleOnce() {
         ambientCameraMessage = nil
-        ambientCameraService.sampleOnce(preferredCameraUniqueID: configuration.ambientCamera.preferredCameraUniqueID) { [weak self] result in
+        ambientCameraService.sampleOnce(
+            preferredCameraUniqueID: configuration.ambientCamera.preferredCameraUniqueID,
+            calibration: configuration.ambientCamera.calibration
+        ) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.handleAmbientSampleResult(result, forceApply: true)
             }
+        }
+    }
+
+    func calibrateAmbientCamera() async {
+        guard !isCalibratingCamera else { return }
+        isCalibratingCamera = true
+        ambientCameraMessage = nil
+        defer { isCalibratingCamera = false }
+
+        let granted = await AmbientLightCameraService.requestAccess()
+        refreshAvailableCameras()
+        guard granted else {
+            ambientCameraMessage = AmbientCameraError.permissionDenied.localizedDescription
+            return
+        }
+        guard !availableCameras.isEmpty else {
+            ambientCameraMessage = AmbientCameraError.noPhysicalCamera.localizedDescription
+            return
+        }
+
+        let preferredID = configuration.ambientCamera.preferredCameraUniqueID
+        let result: Result<CameraCalibrationProfile, Error> = await withCheckedContinuation { continuation in
+            ambientCameraService.calibrateNeutralBaseline(preferredCameraUniqueID: preferredID) { res in
+                continuation.resume(returning: res)
+            }
+        }
+
+        switch result {
+        case .success(let profile):
+            configuration.ambientCamera.calibration = profile
+            ambientHysteresis.reset()
+            saveConfiguration()
+            ambientCameraService.updateCalibration(profile)
+            ambientCameraMessage = String(
+                format: "已完成顶光中性校准（通道修正 %.2f / %.2f / %.2f）。",
+                profile.gainR,
+                profile.gainG,
+                profile.gainB
+            )
+            triggerAmbientSampleOnce()
+        case .failure(let error):
+            ambientCameraMessage = "顶光校准失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func sampleAmbientOnceAsync() async -> AmbientLightReading? {
+        let preferredID = configuration.ambientCamera.preferredCameraUniqueID
+        let calibration = configuration.ambientCamera.calibration
+        let result: Result<AmbientLightReading, Error> = await withCheckedContinuation { continuation in
+            ambientCameraService.sampleOnce(
+                preferredCameraUniqueID: preferredID,
+                calibration: calibration
+            ) { res in
+                continuation.resume(returning: res)
+            }
+        }
+        switch result {
+        case .success(let reading):
+            latestAmbientReading = reading
+            return reading
+        case .failure(let error):
+            ambientCameraMessage = error.localizedDescription
+            return latestAmbientReading
         }
     }
 
@@ -1615,12 +1791,22 @@ final class AppState {
         miniMaxMessage = nil
         defer { isAnalyzingMiniMax = false }
 
+        var ambientForPrompt: AmbientLightReading? = nil
+        if configuration.ambientCamera.enabled {
+            let isStale = latestAmbientReading.map { Date().timeIntervalSince($0.timestamp) > 15.0 } ?? true
+            ambientForPrompt = isStale ? await sampleAmbientOnceAsync() : latestAmbientReading
+        }
+
+        let displayPref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
+
         do {
             let recommendation = try await MiniMaxColorAdvisorService.analyzeAndRecommend(
                 preference: configuration.miniMax,
                 display: display,
+                displayPreference: displayPref,
                 frontmostAppName: activeFrontmostAppName,
-                ambientReading: latestAmbientReading,
+                ambientReading: ambientForPrompt,
+                solarLocation: configuration.solarLocation,
                 userIntent: userIntent
             )
             miniMaxRecommendation = recommendation
@@ -1630,7 +1816,6 @@ final class AppState {
     }
 
     func applyMiniMaxRecommendation(_ rec: AIColorRecommendation, for display: DisplayInfo) {
-        setBrightness(rec.brightness, for: display)
         var pref = configuration.displayPreferences[display.storageKey] ?? DisplayPreference()
         pref.colorAdjustEnabled = true
         pref.colorTemperatureKelvin = rec.colorTemperatureKelvin
@@ -1640,9 +1825,54 @@ final class AppState {
         pref.imageAdjustment.gainGreen = rec.gainGreen
         pref.imageAdjustment.gainBlue = rec.gainBlue
         configuration.displayPreferences[display.storageKey] = pref
+
+        let solarTarget = configuration.solarLocation.enabled
+            ? SolarLightingEngine.lightingTarget(location: configuration.solarLocation)
+            : nil
+        let anchorReading = configuration.ambientCamera.enabled ? (ambientHysteresis.committedReading ?? latestAmbientReading) : nil
+        let anchorKelvin = anchorReading.map {
+            AmbientAdaptationMath.fusedAmbientKelvin(
+                reading: $0,
+                solarTarget: solarTarget,
+                allowCoolShiftAbove6500K: configuration.ambientCamera.allowCoolShiftAbove6500K
+            )
+        }
+        configuration.ambientCamera.aiAnchorByDisplay[display.storageKey] = AIAdaptationAnchor(
+            displayStorageKey: display.storageKey,
+            targetBrightness: rec.brightness,
+            targetKelvin: rec.colorTemperatureKelvin,
+            anchorAmbientLuma: anchorReading?.luma,
+            anchorAmbientKelvin: anchorKelvin
+        )
+        configuration.ambientCamera.manualBrightnessBiasByDisplay[display.storageKey] = 0.0
+
+        setBrightness(rec.brightness, for: display, isAutomatic: true)
         saveConfiguration()
-        recomputeAllDisplayColors()
-        displayMessage = "已应用 MiniMax AI 推荐调色（\(Int(rec.colorTemperatureKelvin.rounded()))K · 亮度 \(Int((rec.brightness * 100).rounded()))%）。"
+        recomputeAllDisplayColors(animated: true)
+        displayMessage = "已应用 MiniMax AI 推荐调色（\(Int(rec.colorTemperatureKelvin.rounded()))K · 亮度 \(Int((rec.brightness * 100).rounded()))%），后续环境跟踪将围绕此方案锚定微调。"
+    }
+
+    func clearAIAnchor(for display: DisplayInfo) {
+        configuration.ambientCamera.aiAnchorByDisplay.removeValue(forKey: display.storageKey)
+        saveConfiguration()
+        recomputeAllDisplayColors(animated: true)
+    }
+
+    func aiContextSummaryText() -> String {
+        let solarText: String
+        if configuration.solarLocation.enabled {
+            solarText = "\(solarSchedule.cityName)·\(solarSchedule.phase.title)"
+        } else {
+            solarText = "本地时间"
+        }
+
+        let camText: String
+        if configuration.ambientCamera.enabled {
+            camText = configuration.ambientCamera.calibration != nil ? "已校准顶光" : "实时顶光(未校准)"
+        } else {
+            camText = "未开摄像头"
+        }
+        return "本次参考：\(solarText) + \(camText)"
     }
 
     func saveMiniMaxRecommendationAsAppRule(
@@ -1689,23 +1919,29 @@ final class AppState {
             }
         }()
 
+        let effectiveAmbient = configuration.ambientCamera.enabled
+            ? (ambientHysteresis.committedReading ?? latestAmbientReading)
+            : nil
+
         return ColorPipelineEngine.resolve(
             displayPreference: pref,
             effectiveSoftwareBrightness: swBrightness,
             eyeCare: configuration.eyeCare,
             ambientCamera: configuration.ambientCamera,
-            ambientReading: latestAmbientReading,
+            ambientReading: effectiveAmbient,
             frontmostBundleID: activeFrontmostBundleID,
-            perAppRules: configuration.perAppColorRules
+            perAppRules: configuration.perAppColorRules,
+            solarLocation: configuration.solarLocation,
+            aiAnchor: configuration.ambientCamera.aiAnchorByDisplay[display.storageKey]
         )
     }
 
-    func recomputeAllDisplayColors() {
+    func recomputeAllDisplayColors(animated: Bool = false) {
         guard let displayManager else { return }
         var updatedSources: [CGDirectDisplayID: EffectiveColorSource] = [:]
         for display in displays {
             let output = resolveColorOutput(for: display)
-            displayManager.applyResolvedColorOutput(output, for: display)
+            displayManager.applyResolvedColorOutput(output, for: display, animated: animated)
             updatedSources[display.id] = output.source
         }
         if updatedSources != activeColorSourceByDisplay {
@@ -1716,10 +1952,14 @@ final class AppState {
     private func syncEyeCareTimer() {
         eyeCareTimer?.invalidate()
         eyeCareTimer = nil
-        if configuration.eyeCare.enabled && configuration.eyeCare.scheduleEnabled {
+        let needsMinuteTick = (configuration.eyeCare.enabled && configuration.eyeCare.scheduleEnabled)
+            || configuration.solarLocation.enabled
+        if needsMinuteTick {
             eyeCareTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.recomputeAllDisplayColors()
+                    guard let self else { return }
+                    self.refreshSolarSchedule()
+                    self.recomputeAllDisplayColors(animated: true)
                 }
             }
         }
@@ -1745,7 +1985,9 @@ final class AppState {
         }
         ambientCameraService.start(
             intervalSeconds: configuration.ambientCamera.sampleIntervalSeconds,
-            preferredCameraUniqueID: configuration.ambientCamera.preferredCameraUniqueID
+            mode: configuration.ambientCamera.samplingMode,
+            preferredCameraUniqueID: configuration.ambientCamera.preferredCameraUniqueID,
+            calibration: configuration.ambientCamera.calibration
         ) { [weak self] result in
             Task { @MainActor [weak self] in
                 self?.handleAmbientSampleResult(result, forceApply: false)
@@ -1758,6 +2000,13 @@ final class AppState {
         case .success(let reading):
             latestAmbientReading = reading
             ambientCameraMessage = nil
+            let (committed, didChange) = ambientHysteresis.ingest(reading, forceCommit: forceApply)
+            ambientCameraService.reportStability(changed: didChange || forceApply)
+
+            guard didChange || forceApply else {
+                return
+            }
+
             let isColorAccurateAppActive: Bool = {
                 guard let bid = activeFrontmostBundleID else { return false }
                 return configuration.perAppColorRules.contains {
@@ -1768,17 +2017,22 @@ final class AppState {
                (configuration.ambientCamera.enabled || forceApply),
                configuration.ambientCamera.autoBrightnessEnabled {
                 for display in displays {
+                    let anchor = configuration.ambientCamera.aiAnchorByDisplay[display.storageKey]
+                    let manualBias = configuration.ambientCamera.manualBrightnessBiasByDisplay[display.storageKey] ?? 0.0
                     let target = AmbientAdaptationMath.recommendedBrightness(
-                        luma: reading.luma,
+                        luma: committed.luma,
                         currentBrightness: display.brightness,
-                        sensitivity: configuration.ambientCamera.brightnessSensitivity
+                        sensitivity: configuration.ambientCamera.brightnessSensitivity,
+                        deadband: 0.06,
+                        manualBias: manualBias,
+                        aiAnchor: anchor
                     )
-                    if abs(target - display.brightness) >= 0.015 {
-                        setBrightness(target, for: display)
+                    if abs(target - display.brightness) >= 0.02 {
+                        setBrightness(target, for: display, isAutomatic: true)
                     }
                 }
             }
-            recomputeAllDisplayColors()
+            recomputeAllDisplayColors(animated: true)
         case .failure(let error):
             ambientCameraMessage = error.localizedDescription
         }

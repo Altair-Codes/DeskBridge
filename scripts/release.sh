@@ -75,7 +75,33 @@ content = b''.join(chunks)
 pathlib.Path(sys.argv[2]).write_bytes(b'icns' + struct.pack('>I', len(content) + 8) + content)
 PY
 
-  codesign --force --sign - "$APP_PATH"
+  resolve_signing_identity() {
+    if [ -n "${DESKBRIDGE_CODESIGN_IDENTITY:-}" ]; then
+      printf '%s\n' "$DESKBRIDGE_CODESIGN_IDENTITY"
+      return
+    fi
+    local identities=""
+    local matched=""
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    for candidate in "DeskBridge Local Signing" "Developer ID Application" "Apple Development"; do
+      matched="$(printf '%s\n' "$identities" | grep -F "$candidate" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+      if [ -n "$matched" ]; then
+        printf '%s\n' "$matched"
+        return
+      fi
+    done
+    printf '%s\n' "-"
+  }
+
+  SIGN_IDENTITY="$(resolve_signing_identity)"
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    echo "    [提示] 当前未发现持久代码签名证书，回退为临时 Ad-hoc 签名 (-)。"
+    echo "           每次重编会变更 CDHash 导致辅助功能需重新勾选；可在「钥匙串访问」创建名为 \"DeskBridge Local Signing\" 的代码签名证书或设置 DESKBRIDGE_CODESIGN_IDENTITY。"
+    codesign --force --sign - "$APP_PATH"
+  else
+    echo "    使用持久代码签名证书: $SIGN_IDENTITY"
+    codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_PATH"
+  fi
   codesign --verify --strict "$APP_PATH"
 fi
 

@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AppKit
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -27,11 +28,63 @@ enum AmbientCameraError: LocalizedError {
     }
 }
 
-/// 摄像头低频瞬时环境光采样服务：每次仅抓拍单帧均值 RGB（约 0.3 秒）后立即关闭 `AVCaptureSession`，不常亮绿灯、零图像留存。
+/// 摄像头低频瞬时环境光采样服务：
+/// - 适配低像素低帧率 USB 摄像头：跳过冷启动帧后等待自动曝光收敛（最多 ~5.5 秒），仅采顶部/边缘背景加权均值；
+/// - 采完立即关闭 `AVCaptureSession`，不常亮绿灯、零图像留存；
+/// - 支持智能退避（稳态拉长周期）、息屏自动暂停及仅手动/唤醒模式。
 final class AmbientLightCameraService: @unchecked Sendable {
     private let workerQueue = DispatchQueue(label: "com.songh.deskbridge.ambient-camera", qos: .utility)
-    private var timer: DispatchSourceTimer?
+    private var scheduledWorkItem: DispatchWorkItem?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+
+    private var isRunning = false
+    private var isScreenAsleep = false
     private var isSampling = false
+    private var baseIntervalSeconds = 60
+    private var samplingMode: AmbientSamplingMode = .adaptiveBackoff
+    private var preferredCameraUniqueID: String?
+    private var calibration: CameraCalibrationProfile?
+    private var sampleHandler: (@Sendable (Result<AmbientLightReading, Error>) -> Void)?
+    private var stableStreak = 0
+
+    init() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.workerQueue.async {
+                self?.isScreenAsleep = true
+                self?.scheduledWorkItem?.cancel()
+                self?.scheduledWorkItem = nil
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.workerQueue.async {
+                guard let self else { return }
+                self.isScreenAsleep = false
+                self.stableStreak = 0
+                guard self.isRunning else { return }
+                self.scheduleNextSample(delaySeconds: 2.5)
+            }
+        }
+    }
+
+    deinit {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        stop()
+    }
 
     static func availableCameras(includeContinuity: Bool = false) -> [CameraDeviceInfo] {
         let session = AVCaptureDevice.DiscoverySession(
@@ -74,49 +127,94 @@ final class AmbientLightCameraService: @unchecked Sendable {
 
     func start(
         intervalSeconds: Int,
+        mode: AmbientSamplingMode = .adaptiveBackoff,
         preferredCameraUniqueID: String?,
+        calibration: CameraCalibrationProfile? = nil,
         onSample: @escaping @Sendable (Result<AmbientLightReading, Error>) -> Void
     ) {
-        stop()
-        let interval = max(10, min(intervalSeconds, 300))
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.scheduledWorkItem?.cancel()
+            self.scheduledWorkItem = nil
+            self.isRunning = true
+            self.baseIntervalSeconds = max(15, min(intervalSeconds, 600))
+            self.samplingMode = mode
+            self.preferredCameraUniqueID = preferredCameraUniqueID
+            self.calibration = calibration
+            self.sampleHandler = onSample
+            self.stableStreak = 0
 
-        // 先执行一次首帧采样，随后按设定间隔低频触发
-        triggerSingleSample(preferredCameraUniqueID: preferredCameraUniqueID, onSample: onSample)
-
-        let source = DispatchSource.makeTimerSource(queue: workerQueue)
-        source.schedule(deadline: .now() + .seconds(interval), repeating: .seconds(interval), leeway: .seconds(2))
-        source.setEventHandler { [weak self] in
-            self?.triggerSingleSample(preferredCameraUniqueID: preferredCameraUniqueID, onSample: onSample)
+            guard !self.isScreenAsleep else { return }
+            self.executeSingleSample(
+                preferredCameraUniqueID: preferredCameraUniqueID,
+                calibration: calibration,
+                timeoutSeconds: 5.5,
+                onSample: onSample
+            )
+            if mode == .adaptiveBackoff {
+                self.scheduleNextSample(delaySeconds: Double(self.nextBackoffIntervalSeconds()))
+            }
         }
-        timer = source
-        source.resume()
+    }
+
+    func updateCalibration(_ calibration: CameraCalibrationProfile?) {
+        workerQueue.async { [weak self] in
+            self?.calibration = calibration
+        }
+    }
+
+    func reportStability(changed: Bool) {
+        workerQueue.async { [weak self] in
+            guard let self, self.isRunning, self.samplingMode == .adaptiveBackoff else { return }
+            if changed {
+                self.stableStreak = 0
+            } else {
+                self.stableStreak = min(self.stableStreak + 1, 6)
+            }
+            if !self.isScreenAsleep {
+                self.scheduleNextSample(delaySeconds: Double(self.nextBackoffIntervalSeconds()))
+            }
+        }
     }
 
     func stop() {
-        timer?.cancel()
-        timer = nil
+        workerQueue.async { [weak self] in
+            guard let self else { return }
+            self.isRunning = false
+            self.scheduledWorkItem?.cancel()
+            self.scheduledWorkItem = nil
+            self.sampleHandler = nil
+            self.stableStreak = 0
+        }
     }
 
     func sampleOnce(
         preferredCameraUniqueID: String?,
+        calibration: CameraCalibrationProfile? = nil,
         completion: @escaping @Sendable (Result<AmbientLightReading, Error>) -> Void
     ) {
         workerQueue.async { [weak self] in
-            self?.triggerSingleSample(preferredCameraUniqueID: preferredCameraUniqueID, onSample: completion)
+            self?.executeSingleSample(
+                preferredCameraUniqueID: preferredCameraUniqueID,
+                calibration: calibration ?? self?.calibration,
+                timeoutSeconds: 5.5,
+                onSample: completion
+            )
         }
     }
 
-    private func triggerSingleSample(
+    func calibrateNeutralBaseline(
         preferredCameraUniqueID: String?,
-        onSample: @escaping @Sendable (Result<AmbientLightReading, Error>) -> Void
+        completion: @escaping @Sendable (Result<CameraCalibrationProfile, Error>) -> Void
     ) {
         workerQueue.async { [weak self] in
-            guard let self, !self.isSampling else { return }
+            guard let self else { return }
+            guard !self.isSampling else { return }
             self.isSampling = true
             defer { self.isSampling = false }
 
             guard Self.authorizationStatus() == .authorized else {
-                DispatchQueue.main.async { onSample(.failure(AmbientCameraError.permissionDenied)) }
+                DispatchQueue.main.async { completion(.failure(AmbientCameraError.permissionDenied)) }
                 return
             }
 
@@ -130,18 +228,113 @@ final class AmbientLightCameraService: @unchecked Sendable {
             }()
 
             guard let chosenInfo, let device = AVCaptureDevice(uniqueID: chosenInfo.uniqueID) else {
-                DispatchQueue.main.async { onSample(.failure(AmbientCameraError.noPhysicalCamera)) }
+                DispatchQueue.main.async { completion(.failure(AmbientCameraError.noPhysicalCamera)) }
                 return
             }
 
-            let result = self.captureOneMeanReading(from: device)
-            DispatchQueue.main.async {
-                onSample(result)
+            let rawResult = self.captureConvergedReading(from: device, calibration: nil, timeoutSeconds: 7.0)
+            switch rawResult {
+            case .success(let reading):
+                let avg = max((reading.rawR + reading.rawG + reading.rawB) / 3.0, 0.05)
+                let gainR = min(max(avg / max(reading.rawR, 0.05), 0.65), 1.45)
+                let gainG = min(max(avg / max(reading.rawG, 0.05), 0.65), 1.45)
+                let gainB = min(max(avg / max(reading.rawB, 0.05), 0.65), 1.45)
+                let profile = CameraCalibrationProfile(
+                    cameraUniqueID: chosenInfo.uniqueID,
+                    gainR: gainR,
+                    gainG: gainG,
+                    gainB: gainB,
+                    referenceLuma: reading.luma
+                )
+                self.calibration = profile
+                DispatchQueue.main.async { completion(.success(profile)) }
+            case .failure(let error):
+                DispatchQueue.main.async { completion(.failure(error)) }
             }
         }
     }
 
-    private func captureOneMeanReading(from device: AVCaptureDevice) -> Result<AmbientLightReading, Error> {
+    private func nextBackoffIntervalSeconds() -> Int {
+        let multiplier: Int
+        switch stableStreak {
+        case 0: multiplier = 1
+        case 1: multiplier = 2
+        default: multiplier = 4
+        }
+        return min(baseIntervalSeconds * multiplier, 600)
+    }
+
+    private func scheduleNextSample(delaySeconds: TimeInterval) {
+        scheduledWorkItem?.cancel()
+        guard isRunning, !isScreenAsleep else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning, !self.isScreenAsleep, let handler = self.sampleHandler else { return }
+            self.executeSingleSample(
+                preferredCameraUniqueID: self.preferredCameraUniqueID,
+                calibration: self.calibration,
+                timeoutSeconds: 5.5,
+                onSample: handler
+            )
+            if self.samplingMode == .adaptiveBackoff {
+                self.scheduleNextSample(delaySeconds: Double(self.nextBackoffIntervalSeconds()))
+            }
+        }
+        scheduledWorkItem = work
+        workerQueue.asyncAfter(deadline: .now() + max(2.0, delaySeconds), execute: work)
+    }
+
+    private func executeSingleSample(
+        preferredCameraUniqueID: String?,
+        calibration: CameraCalibrationProfile?,
+        timeoutSeconds: TimeInterval,
+        onSample: @escaping @Sendable (Result<AmbientLightReading, Error>) -> Void
+    ) {
+        guard !isSampling else { return }
+        isSampling = true
+        defer { isSampling = false }
+
+        guard Self.authorizationStatus() == .authorized else {
+            DispatchQueue.main.async { onSample(.failure(AmbientCameraError.permissionDenied)) }
+            return
+        }
+
+        let cameras = Self.availableCameras(includeContinuity: false)
+        let chosenInfo: CameraDeviceInfo? = {
+            if let preferredCameraUniqueID,
+               let exact = cameras.first(where: { $0.uniqueID == preferredCameraUniqueID }) {
+                return exact
+            }
+            return cameras.first
+        }()
+
+        guard let chosenInfo, let device = AVCaptureDevice(uniqueID: chosenInfo.uniqueID) else {
+            DispatchQueue.main.async { onSample(.failure(AmbientCameraError.noPhysicalCamera)) }
+            return
+        }
+
+        let activeCalibration: CameraCalibrationProfile? = {
+            guard let calibration else { return nil }
+            if calibration.cameraUniqueID.isEmpty || calibration.cameraUniqueID == chosenInfo.uniqueID {
+                return calibration
+            }
+            return nil
+        }()
+
+        let result = captureConvergedReading(
+            from: device,
+            calibration: activeCalibration,
+            timeoutSeconds: timeoutSeconds
+        )
+        DispatchQueue.main.async {
+            onSample(result)
+        }
+    }
+
+    private func captureConvergedReading(
+        from device: AVCaptureDevice,
+        calibration: CameraCalibrationProfile?,
+        timeoutSeconds: TimeInterval
+    ) -> Result<AmbientLightReading, Error> {
         let session = AVCaptureSession()
         session.beginConfiguration()
         if session.canSetSessionPreset(.low) {
@@ -167,7 +360,7 @@ final class AmbientLightCameraService: @unchecked Sendable {
         output.alwaysDiscardsLateVideoFrames = true
 
         let semaphore = DispatchSemaphore(value: 0)
-        let delegate = SingleFrameDelegate(skipFrames: 3) { _ in
+        let delegate = ConvergedTopLightDelegate(skipColdFrames: 2, calibration: calibration) {
             semaphore.signal()
         }
         let sampleQueue = DispatchQueue(label: "com.songh.deskbridge.camera-frame")
@@ -181,27 +374,51 @@ final class AmbientLightCameraService: @unchecked Sendable {
         session.commitConfiguration()
 
         session.startRunning()
-        let waitResult = semaphore.wait(timeout: .now() + 2.5)
+        _ = semaphore.wait(timeout: .now() + timeoutSeconds)
         output.setSampleBufferDelegate(nil, queue: nil)
         session.stopRunning()
 
-        guard waitResult == .success, let reading = delegate.reading else {
+        guard let reading = delegate.finalReading() else {
             return .failure(AmbientCameraError.captureTimedOut)
         }
         return .success(reading)
     }
 
-    private final class SingleFrameDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+    /// 曝光收敛 + 顶光边缘加权采样代理：
+    /// - 跳过冷启动前 2 帧，兼容低帧率 USB 摄像头；
+    /// - 上部 35% 顶光区域权重 3.0，左右 15% 边缘权重 1.5，中心屏幕反光/人脸区域仅权重 0.4；
+    /// - 自动过滤纯白过曝与死黑噪点，并在相邻两帧亮度收敛时立即结束采样释放摄像头。
+    private final class ConvergedTopLightDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
         private let lock = NSLock()
-        private let skipFrames: Int
+        private let skipColdFrames: Int
+        private let calibration: CameraCalibrationProfile?
+        private let onConverged: () -> Void
+
         private var frameCount = 0
         private var finished = false
-        private let onFinished: (AmbientLightReading?) -> Void
-        var reading: AmbientLightReading?
+        private var samples: [(r: Double, g: Double, b: Double, luma: Double)] = []
+        private var stableFrames = 0
 
-        init(skipFrames: Int, onFinished: @escaping (AmbientLightReading?) -> Void) {
-            self.skipFrames = skipFrames
-            self.onFinished = onFinished
+        init(
+            skipColdFrames: Int,
+            calibration: CameraCalibrationProfile?,
+            onConverged: @escaping () -> Void
+        ) {
+            self.skipColdFrames = skipColdFrames
+            self.calibration = calibration
+            self.onConverged = onConverged
+        }
+
+        func finalReading() -> AmbientLightReading? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !samples.isEmpty else { return nil }
+            let tail = samples.suffix(2)
+            let count = Double(tail.count)
+            let meanR = tail.reduce(0.0) { $0 + $1.r } / count
+            let meanG = tail.reduce(0.0) { $0 + $1.g } / count
+            let meanB = tail.reduce(0.0) { $0 + $1.b } / count
+            return AmbientLightReading.fromRGB(meanR: meanR, meanG: meanG, meanB: meanB, calibration: calibration)
         }
 
         func captureOutput(
@@ -213,11 +430,32 @@ final class AmbientLightCameraService: @unchecked Sendable {
             defer { lock.unlock() }
             guard !finished else { return }
             frameCount += 1
-            guard frameCount > skipFrames,
+            guard frameCount > skipColdFrames,
                   let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
                 return
             }
 
+            guard let stats = sampleWeightedRGB(imageBuffer: imageBuffer) else {
+                return
+            }
+            let luma = 0.2126 * stats.r + 0.7152 * stats.g + 0.0722 * stats.b
+            if let prev = samples.last {
+                if abs(luma - prev.luma) < 0.018 {
+                    stableFrames += 1
+                } else {
+                    stableFrames = 0
+                }
+            }
+            samples.append((r: stats.r, g: stats.g, b: stats.b, luma: luma))
+
+            // 低帧率设备最多等待约 5 帧有效帧，或者连续 2 次曝光收敛即完成
+            if (samples.count >= 3 && stableFrames >= 1) || samples.count >= 5 {
+                finished = true
+                onConverged()
+            }
+        }
+
+        private func sampleWeightedRGB(imageBuffer: CVImageBuffer) -> (r: Double, g: Double, b: Double)? {
             CVPixelBufferLockBaseAddress(imageBuffer, .readOnly)
             defer { CVPixelBufferUnlockBaseAddress(imageBuffer, .readOnly) }
 
@@ -225,41 +463,61 @@ final class AmbientLightCameraService: @unchecked Sendable {
             let height = CVPixelBufferGetHeight(imageBuffer)
             let bytesPerRow = CVPixelBufferGetBytesPerRow(imageBuffer)
             guard let base = CVPixelBufferGetBaseAddress(imageBuffer), width > 0, height > 0 else {
-                return
+                return nil
             }
 
             let stepY = max(1, height / 48)
             let stepX = max(1, width / 64)
-            var sumR: Double = 0
-            var sumG: Double = 0
-            var sumB: Double = 0
-            var samples = 0
+            let topCutoff = Int(Double(height) * 0.35)
+            let leftCutoff = Int(Double(width) * 0.15)
+            let rightCutoff = Int(Double(width) * 0.85)
+
+            var filteredR = 0.0
+            var filteredG = 0.0
+            var filteredB = 0.0
+            var filteredWeight = 0.0
+
+            var allR = 0.0
+            var allG = 0.0
+            var allB = 0.0
+            var allWeight = 0.0
 
             let ptr = base.assumingMemoryBound(to: UInt8.self)
             var y = 0
             while y < height {
                 let row = ptr.advanced(by: y * bytesPerRow)
+                let isTopZone = y < topCutoff
                 var x = 0
                 while x < width {
                     let px = x * 4
-                    sumB += Double(row[px]) / 255.0
-                    sumG += Double(row[px + 1]) / 255.0
-                    sumR += Double(row[px + 2]) / 255.0
-                    samples += 1
+                    let b = Double(row[px]) / 255.0
+                    let g = Double(row[px + 1]) / 255.0
+                    let r = Double(row[px + 2]) / 255.0
+                    let isEdgeZone = x < leftCutoff || x > rightCutoff
+                    let weight = isTopZone ? 3.0 : (isEdgeZone ? 1.5 : 0.4)
+
+                    allR += r * weight
+                    allG += g * weight
+                    allB += b * weight
+                    allWeight += weight
+
+                    let peak = max(r, max(g, b))
+                    if peak >= 0.03 && peak <= 0.96 {
+                        filteredR += r * weight
+                        filteredG += g * weight
+                        filteredB += b * weight
+                        filteredWeight += weight
+                    }
                     x += stepX
                 }
                 y += stepY
             }
 
-            guard samples > 0 else { return }
-            let reading = AmbientLightReading.fromRGB(
-                meanR: sumR / Double(samples),
-                meanG: sumG / Double(samples),
-                meanB: sumB / Double(samples)
-            )
-            self.reading = reading
-            finished = true
-            onFinished(reading)
+            if filteredWeight >= allWeight * 0.12 && filteredWeight > 0 {
+                return (filteredR / filteredWeight, filteredG / filteredWeight, filteredB / filteredWeight)
+            }
+            guard allWeight > 0 else { return nil }
+            return (allR / allWeight, allG / allWeight, allB / allWeight)
         }
     }
 }

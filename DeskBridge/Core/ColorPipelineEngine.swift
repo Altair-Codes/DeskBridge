@@ -6,7 +6,11 @@ public struct AmbientLightReading: Equatable, Sendable {
     public let meanR: Double
     public let meanG: Double
     public let meanB: Double
+    public let rawR: Double
+    public let rawG: Double
+    public let rawB: Double
     public let estimatedKelvin: Double
+    public let isCalibrated: Bool
     public let timestamp: Date
 
     public init(
@@ -15,31 +19,62 @@ public struct AmbientLightReading: Equatable, Sendable {
         meanG: Double,
         meanB: Double,
         estimatedKelvin: Double,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        rawR: Double? = nil,
+        rawG: Double? = nil,
+        rawB: Double? = nil,
+        isCalibrated: Bool = false
     ) {
         self.luma = min(max(luma, 0.0), 1.0)
         self.meanR = min(max(meanR, 0.0), 1.0)
         self.meanG = min(max(meanG, 0.0), 1.0)
         self.meanB = min(max(meanB, 0.0), 1.0)
+        self.rawR = min(max(rawR ?? meanR, 0.0), 1.0)
+        self.rawG = min(max(rawG ?? meanG, 0.0), 1.0)
+        self.rawB = min(max(rawB ?? meanB, 0.0), 1.0)
         self.estimatedKelvin = min(max(estimatedKelvin, ColorTemperatureMath.minKelvin), ColorTemperatureMath.maxKelvin)
+        self.isCalibrated = isCalibrated
         self.timestamp = timestamp
     }
 
-    public static func fromRGB(meanR: Double, meanG: Double, meanB: Double, timestamp: Date = Date()) -> AmbientLightReading {
-        let r = min(max(meanR, 0.0), 1.0)
-        let g = min(max(meanG, 0.0), 1.0)
-        let b = min(max(meanB, 0.0), 1.0)
+    public static func fromRGB(
+        meanR: Double,
+        meanG: Double,
+        meanB: Double,
+        calibration: CameraCalibrationProfile? = nil,
+        timestamp: Date = Date()
+    ) -> AmbientLightReading {
+        let rawR = min(max(meanR, 0.0), 1.0)
+        let rawG = min(max(meanG, 0.0), 1.0)
+        let rawB = min(max(meanB, 0.0), 1.0)
+
+        let r: Double
+        let g: Double
+        let b: Double
+        let calibrated: Bool
+        if let calibration {
+            r = min(max(rawR * calibration.gainR, 0.0), 1.0)
+            g = min(max(rawG * calibration.gainG, 0.0), 1.0)
+            b = min(max(rawB * calibration.gainB, 0.0), 1.0)
+            calibrated = true
+        } else {
+            r = rawR
+            g = rawG
+            b = rawB
+            calibrated = false
+        }
+
         let luma = min(max(0.2126 * r + 0.7152 * g + 0.0722 * b, 0.0), 1.0)
 
-        // 按环境光蓝红比估算环境色温（白炽暖光 -> 3000K，日光/中性 -> 6000~6500K，偏冷白 -> 7500K+）
-        let ratio = (b + 0.02) / (r + 0.02)
+        // 按环境光蓝红比估算环境色温（加入中性死区，减少低端传感器轻度蓝偏造成的假冷跳变）
+        let ratio = (b + 0.03) / (r + 0.03)
         let kelvin: Double
-        if ratio <= 1.0 {
-            let t = min(max((ratio - 0.55) / 0.45, 0.0), 1.0)
+        if ratio <= 1.02 {
+            let t = min(max((ratio - 0.55) / 0.47, 0.0), 1.0)
             kelvin = 3000.0 + t * 3500.0
         } else {
-            let t = min(max((ratio - 1.0) / 0.45, 0.0), 1.0)
-            kelvin = 6500.0 + t * 1700.0
+            let t = min(max((ratio - 1.02) / 0.55, 0.0), 1.0)
+            kelvin = 6500.0 + t * 1300.0
         }
 
         return AmbientLightReading(
@@ -48,8 +83,88 @@ public struct AmbientLightReading: Equatable, Sendable {
             meanG: g,
             meanB: b,
             estimatedKelvin: kelvin,
-            timestamp: timestamp
+            timestamp: timestamp,
+            rawR: rawR,
+            rawG: rawG,
+            rawB: rawB,
+            isCalibrated: calibrated
         )
+    }
+}
+
+/// 滞回与死区状态机：
+/// 仅当环境亮度变化 >= 12% 或估算色温变化 >= 350K 且连续 2 次同向确认（或剧变直通）时才更新屏幕目标，稳态纹丝不动。
+public struct AmbientHysteresisState: Equatable, Sendable {
+    public static let lumaDeadband: Double = 0.12
+    public static let kelvinDeadband: Double = 350.0
+    public static let dramaticLumaJump: Double = 0.22
+    public static let dramaticKelvinJump: Double = 600.0
+    public static let confirmationsRequired: Int = 2
+
+    public private(set) var committedReading: AmbientLightReading?
+    private var pendingDirection: Int = 0
+    private var pendingCount: Int = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        committedReading = nil
+        pendingDirection = 0
+        pendingCount = 0
+    }
+
+    public mutating func ingest(
+        _ sample: AmbientLightReading,
+        forceCommit: Bool = false
+    ) -> (committed: AmbientLightReading, didChange: Bool) {
+        guard let current = committedReading, !forceCommit else {
+            committedReading = sample
+            pendingDirection = 0
+            pendingCount = 0
+            return (sample, true)
+        }
+
+        let dLuma = sample.luma - current.luma
+        let dKelvin = sample.estimatedKelvin - current.estimatedKelvin
+        let exceedsLuma = abs(dLuma) >= Self.lumaDeadband
+        let exceedsKelvin = abs(dKelvin) >= Self.kelvinDeadband
+
+        guard exceedsLuma || exceedsKelvin else {
+            pendingDirection = 0
+            pendingCount = 0
+            return (current, false)
+        }
+
+        // 明显开关顶灯等剧变直接切换；温和越界需连续 2 次同向确认
+        if abs(dLuma) >= Self.dramaticLumaJump || abs(dKelvin) >= Self.dramaticKelvinJump {
+            committedReading = sample
+            pendingDirection = 0
+            pendingCount = 0
+            return (sample, true)
+        }
+
+        let direction: Int
+        if abs(dKelvin) >= Self.kelvinDeadband {
+            direction = dKelvin >= 0 ? 1 : -1
+        } else {
+            direction = dLuma >= 0 ? 2 : -2
+        }
+
+        if direction == pendingDirection {
+            pendingCount += 1
+        } else {
+            pendingDirection = direction
+            pendingCount = 1
+        }
+
+        if pendingCount >= Self.confirmationsRequired {
+            committedReading = sample
+            pendingDirection = 0
+            pendingCount = 0
+            return (sample, true)
+        }
+
+        return (current, false)
     }
 }
 
@@ -105,57 +220,118 @@ public enum EyeCareMath {
 }
 
 public enum AmbientAdaptationMath {
-    /// 根据环境亮度计算推荐显示器亮度，内建死区阈值避免亮度轻微抖动时反复写入 DDC。
+    /// 根据环境亮度计算推荐显示器亮度，内建死区阈值并尊重用户手动偏好偏移（Bias）。
     public static func recommendedBrightness(
         luma: Double,
         currentBrightness: Double,
         sensitivity: Double = 1.0,
-        deadband: Double = 0.03
+        deadband: Double = 0.06,
+        manualBias: Double = 0.0,
+        aiAnchor: AIAdaptationAnchor? = nil
     ) -> Double {
         let clampedLuma = min(max(luma, 0.0), 1.0)
         let sens = min(max(sensitivity, 0.4), 1.6)
-        // 暗光下维持可辨识最低亮度 0.22，中高频环境随开方曲线平滑上升
-        let baseTarget = 0.22 + 0.78 * pow(clampedLuma, 0.65 / sens)
-        let target = min(max(baseTarget, 0.20), 1.0)
+        let target: Double
+        if let aiAnchor {
+            let baseLuma = aiAnchor.anchorAmbientLuma ?? clampedLuma
+            let delta = (clampedLuma - baseLuma) * 0.35 * sens
+            target = min(max(aiAnchor.targetBrightness + delta + manualBias, 0.20), 1.0)
+        } else {
+            // 暗光下维持可辨识最低亮度 0.24，中高频环境随开方曲线平滑上升，并叠加个人偏移
+            let baseTarget = 0.24 + 0.76 * pow(clampedLuma, 0.65 / sens) + manualBias
+            target = min(max(baseTarget, 0.20), 1.0)
+        }
         if abs(target - currentBrightness) < deadband {
             return currentBrightness
         }
-        // 指数阻尼平滑接近目标值
         return min(max(currentBrightness + (target - currentBrightness) * 0.55, 0.20), 1.0)
     }
 
-    /// 模拟原彩显示（True Tone）：根据环境光估计色温相对 6500K 的偏移计算温和 RGB 色彩比例补偿。
-    public static func trueToneRGBGain(reading: AmbientLightReading, strength: Double = 0.65) -> RGBGain {
+    /// 融合「日照先验 + 摄像头校准顶光 + AI 锚点」计算温和原彩 RGB 补偿：
+    /// - 默认不允许向 >6500K 冷蓝方向漂移，杜绝室内冷色偏；
+    /// - 若处于 AI 锚定跟踪模式下，仅围绕 AI 锚定时的环境色温计算相对偏移 `Δ`，避免双重叠乘。
+    public static func fusedAmbientKelvin(
+        reading: AmbientLightReading,
+        solarTarget: SolarLightingTarget? = nil,
+        allowCoolShiftAbove6500K: Bool = false
+    ) -> Double {
+        let rawCamKelvin = reading.estimatedKelvin
+        let blended: Double
+        if let solarTarget {
+            let camWeight = reading.isCalibrated ? 0.75 : 0.40
+            blended = rawCamKelvin * camWeight + solarTarget.suggestedKelvin * (1.0 - camWeight)
+        } else {
+            blended = rawCamKelvin
+        }
+
+        let hardUpper = allowCoolShiftAbove6500K ? 7000.0 : ColorTemperatureMath.neutralKelvin
+        let solarUpper = solarTarget?.maxSafeKelvin ?? ColorTemperatureMath.neutralKelvin
+        let upperLimit = min(hardUpper, allowCoolShiftAbove6500K ? hardUpper : solarUpper)
+        return min(max(blended, 4200.0), upperLimit)
+    }
+
+    public static func trueToneRGBGain(
+        reading: AmbientLightReading,
+        strength: Double = 0.65,
+        solarTarget: SolarLightingTarget? = nil,
+        allowCoolShiftAbove6500K: Bool = false,
+        aiAnchor: AIAdaptationAnchor? = nil
+    ) -> RGBGain {
         let clampedStrength = min(max(strength, 0.0), 1.0)
         guard clampedStrength > 0.01 else {
             return RGBGain(red: 1.0, green: 1.0, blue: 1.0)
         }
-        // 以中性 6500K 为中心向环境色温温和靠拢（最大偏移限定在 4600K..7200K 以免严重偏色）
-        let blendedKelvin = 6500.0 + (reading.estimatedKelvin - 6500.0) * (0.45 * clampedStrength)
-        let safeKelvin = min(max(blendedKelvin, 4600.0), 7200.0)
-        let gain = ColorTemperatureMath.rgbGain(forKelvin: safeKelvin)
+
+        let fusedKelvin = fusedAmbientKelvin(
+            reading: reading,
+            solarTarget: solarTarget,
+            allowCoolShiftAbove6500K: allowCoolShiftAbove6500K
+        )
+
+        let targetKelvin: Double
+        if let aiAnchor {
+            let anchorAmbient = aiAnchor.anchorAmbientKelvin ?? fusedKelvin
+            let deltaKelvin = fusedKelvin - anchorAmbient
+            if abs(deltaKelvin) < 180.0 {
+                return RGBGain(red: 1.0, green: 1.0, blue: 1.0)
+            }
+            // 以 6500K 为中性点表达相对变化，避免与 AI 写入的 baseKelvin 叠加过暖/过冷
+            targetKelvin = min(max(ColorTemperatureMath.neutralKelvin + deltaKelvin * 0.40 * clampedStrength, 4800.0), 7000.0)
+        } else {
+            let blendedKelvin = ColorTemperatureMath.neutralKelvin
+                + (fusedKelvin - ColorTemperatureMath.neutralKelvin) * (0.52 * clampedStrength)
+            targetKelvin = min(max(blendedKelvin, 4600.0), allowCoolShiftAbove6500K ? 7000.0 : ColorTemperatureMath.neutralKelvin)
+        }
+
+        let gain = ColorTemperatureMath.rgbGain(forKelvin: targetKelvin)
         return RGBGain(
-            red: min(max(gain.red, 0.78), 1.05),
-            green: min(max(gain.green, 0.78), 1.05),
-            blue: min(max(gain.blue, 0.72), 1.05)
+            red: min(max(gain.red, 0.78), 1.02),
+            green: min(max(gain.green, 0.78), 1.02),
+            blue: min(max(gain.blue, 0.70), 1.02)
         )
     }
 }
 
 public enum EffectiveColorSource: Equatable, Sendable {
     case baseline
+    case solar(phase: SolarDaylightPhase)
     case eyeCare(blend: Double)
     case trueTone
     case eyeCareAndTrueTone
+    case aiAnchored
+    case aiAnchoredTrueTone
     case appAccurate(appName: String)
     case appCustom(appName: String)
 
     public var badgeTitle: String? {
         switch self {
         case .baseline: return nil
+        case .solar(let phase): return "日照 · \(phase.title)"
         case .eyeCare: return "护眼生效中"
         case .trueTone: return "原彩适应中"
         case .eyeCareAndTrueTone: return "护眼 + 原彩"
+        case .aiAnchored: return "AI 方案生效中"
+        case .aiAnchoredTrueTone: return "AI 锚点跟踪中"
         case .appAccurate(let app): return "\(app) · 精准直通"
         case .appCustom(let app): return "\(app) · 专属调色"
         }
@@ -190,9 +366,9 @@ public struct EffectiveColorOutput: Equatable, Sendable {
     }
 }
 
-/// 分层色彩合成引擎：
-/// - 若命中已启用的「按 App 调色规则」，最高优先级接管（精准直通旁路护眼原彩，或应用 App 专属调色与 ICC）；
-/// - 否则将「手动基础图像调整 × 定时护眼平滑渐变 × 摄像头原彩补偿」自然叠加合成。
+/// 分层色彩合成引擎（2×2 四态自适应 + 按 App 最高优先级）：
+/// - 若命中已启用的「按 App 调色规则」，最高优先级接管（精准直通旁路护眼/原彩/日照，或应用 App 专属调色与 ICC）；
+/// - 否则根据「摄像头开/关 × AI 锚点开/关」融合日照天文曲线、手动调色、定时护眼与原彩相对补偿。
 public enum ColorPipelineEngine {
     public static func resolve(
         displayPreference: DisplayPreference,
@@ -202,7 +378,9 @@ public enum ColorPipelineEngine {
         ambientCamera: AmbientCameraPreference,
         ambientReading: AmbientLightReading?,
         frontmostBundleID: String?,
-        perAppRules: [PerAppColorRule]
+        perAppRules: [PerAppColorRule],
+        solarLocation: SolarLocationPreference? = nil,
+        aiAnchor: AIAdaptationAnchor? = nil
     ) -> EffectiveColorOutput {
         if let frontmostBundleID,
            let matchedRule = perAppRules.first(where: {
@@ -242,9 +420,25 @@ public enum ColorPipelineEngine {
         }
 
         let adj = displayPreference.imageAdjustment
-        let baseKelvin = displayPreference.colorAdjustEnabled
-            ? displayPreference.colorTemperatureKelvin
-            : ColorTemperatureMath.neutralKelvin
+        let solarTarget: SolarLightingTarget? = {
+            guard let solarLocation, solarLocation.enabled else { return nil }
+            return SolarLightingEngine.lightingTarget(for: now, location: solarLocation)
+        }()
+
+        // 若用户未手动锁定色温且无 AI 锚点，无摄像头或日落阶段自然衔接 NOAA 日照色温曲线
+        let solarActive = !displayPreference.colorAdjustEnabled
+            && aiAnchor == nil
+            && !ambientCamera.enabled
+            && (solarTarget?.schedule.nightBlend ?? 0.0) > 0.02
+
+        let baseKelvin: Double
+        if displayPreference.colorAdjustEnabled {
+            baseKelvin = displayPreference.colorTemperatureKelvin
+        } else if let solarTarget, !ambientCamera.enabled, aiAnchor == nil {
+            baseKelvin = solarTarget.suggestedKelvin
+        } else {
+            baseKelvin = ColorTemperatureMath.neutralKelvin
+        }
         let baseGamma = displayPreference.colorAdjustEnabled ? displayPreference.gammaAdjust : 1.0
 
         let eyeCareBlend = EyeCareMath.blendWeight(
@@ -257,7 +451,13 @@ public enum ColorPipelineEngine {
 
         let trueToneActive = ambientCamera.enabled && ambientCamera.trueToneEnabled && ambientReading != nil
         let rawTrueTone = trueToneActive
-            ? AmbientAdaptationMath.trueToneRGBGain(reading: ambientReading!, strength: ambientCamera.trueToneStrength)
+            ? AmbientAdaptationMath.trueToneRGBGain(
+                reading: ambientReading!,
+                strength: ambientCamera.trueToneStrength,
+                solarTarget: solarTarget,
+                allowCoolShiftAbove6500K: ambientCamera.allowCoolShiftAbove6500K,
+                aiAnchor: aiAnchor
+            )
             : RGBGain(red: 1.0, green: 1.0, blue: 1.0)
         let combinedAmbient = RGBGain(
             red: rawTrueTone.red,
@@ -270,8 +470,14 @@ public enum ColorPipelineEngine {
             source = .eyeCareAndTrueTone
         } else if eyeCareBlend > 0.02 {
             source = .eyeCare(blend: eyeCareBlend)
+        } else if aiAnchor != nil && trueToneActive {
+            source = .aiAnchoredTrueTone
         } else if trueToneActive {
             source = .trueTone
+        } else if aiAnchor != nil {
+            source = .aiAnchored
+        } else if solarActive, let solarTarget {
+            source = .solar(phase: solarTarget.schedule.phase)
         } else {
             source = .baseline
         }
@@ -357,19 +563,44 @@ public enum MiniMaxColorProtocol {
         currentBrightness: Double,
         frontmostAppName: String?,
         ambientReading: AmbientLightReading?,
-        userIntent: String
+        userIntent: String,
+        now: Date = Date(),
+        solarLocation: SolarLocationPreference? = nil,
+        currentKelvin: Double = ColorTemperatureMath.neutralKelvin,
+        currentContrast: Double = 0.0,
+        currentGamma: Double = 1.0
     ) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.locale = Locale(identifier: "zh_CN")
+        let timeString = formatter.string(from: now)
+
         var lines: [String] = [
             "请为以下 macOS 显示器推荐一组护眼、对比度舒适且色彩自然的实时调色参数：",
+            "- 当前日期与本地时间：\(timeString)",
             "- 显示器：\(displayName)（物理分辨率 \(nativeResolution)）",
-            "- 当前亮度：\(Int((currentBrightness * 100).rounded()))%"
+            String(
+                format: "- 当前显示参数：亮度 %.0f%%，色温 %.0fK，对比度 %+.0f%%，Gamma %.2f",
+                currentBrightness * 100,
+                currentKelvin,
+                currentContrast * 100,
+                currentGamma
+            )
         ]
+
+        if let solarLocation, solarLocation.enabled {
+            let sched = SolarLightingEngine.schedule(for: now, location: solarLocation)
+            lines.append("- 所在地日照节律：\(sched.summaryText)，当前太阳高度角 \(String(format: "%.1f°", sched.solarElevationDegrees))")
+        }
+
         if let frontmostAppName, !frontmostAppName.isEmpty {
             lines.append("- 当前重点使用应用：\(frontmostAppName)")
         }
         if let ambientReading {
+            let calLabel = ambientReading.isCalibrated ? "已校准顶光" : "未校准原始值"
             lines.append(String(
-                format: "- 摄像头环境光数值特征：亮度 %.0f%%，估算环境色温 %.0fK，环境 RGB 比例 R=%.2f G=%.2f B=%.2f（纯数值无图像）",
+                format: "- 摄像头环境顶光数值特征（%@）：亮度 %.0f%%，估算环境色温 %.0fK，校准后 RGB 比例 R=%.2f G=%.2f B=%.2f（纯数值无图像）",
+                calLabel,
                 ambientReading.luma * 100,
                 ambientReading.estimatedKelvin,
                 ambientReading.meanR,
@@ -377,7 +608,7 @@ public enum MiniMaxColorProtocol {
                 ambientReading.meanB
             ))
         } else {
-            lines.append("- 环境光采样：暂未开启")
+            lines.append("- 环境光采样：暂未开启摄像头（请结合当前时间与当地日照天黑阶段给出合理建议）")
         }
         let cleanedIntent = userIntent.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanedIntent.isEmpty {
@@ -387,7 +618,7 @@ public enum MiniMaxColorProtocol {
         请严格只返回一段 JSON，不要附加任何多余文字或解释，字段如下：
         {
           "brightness": 0.2~1.0 的浮点数,
-          "colorTemperatureKelvin": 2700~9000 的色温数值,
+          "colorTemperatureKelvin": 2700~7500 的色温数值（室内默认不要高于 6500K 除非明确要求冷白）,
           "contrast": -0.5~0.5 的微调对比度（默认 0.0）,
           "gamma": 0.5~2.0 的伽马值（默认 1.0）,
           "gainRed": 0.5~1.5 的红色增益（默认 1.0）,

@@ -6,10 +6,11 @@
 <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.1.0</string>
-<key>CFBundleVersion</key><string>11</string>
+<key>CFBundleShortVersionString</key><string>1.1.1</string>
+<key>CFBundleVersion</key><string>12</string>
 <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 <key>LSUIElement</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSLocationUsageDescription</key><string>仅在您手动点击“自动获取当前位置”时读取所在城市经纬度，用于精确计算本地日出、日落与天黑护眼曲线。</string>
 <key>NSCameraUsageDescription</key><string>仅在您手动开启“摄像头环境光与原彩自适应”后，按选定间隔瞬时采集单帧环境光线与色彩比例，绝不录制、保存或上传任何图像。</string>
 </dict></plist>

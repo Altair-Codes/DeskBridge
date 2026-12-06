@@ -43,12 +43,24 @@ struct MouseSectionView: View {
                     )
                 }
 
+                if !state.conflictingScrollApps.isEmpty {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("检测到 \(state.conflictingScrollApps.joined(separator: "、")) 正在运行。同时开启多个鼠标滚轮工具可能导致滚轮双重反转或卡顿，建议先退出其他滚轮工具或仅保留一个。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 if let msg = state.mouseMessage {
                     Text(msg)
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {
-                    Text("自动区分外接鼠标刻度滚轮与 Mac 触控板连续手势，完全保留触控板自然滚动习惯。鼠标引擎仅订阅滚轮事件，不涉及键盘事件。")
+                    Text("自动区分外接鼠标（含高精度无级滚轮）与 Mac 触控板连续手势，完全保留触控板手势与 Cmd/Ctrl 缩放。鼠标引擎仅订阅滚轮事件，不涉及键盘事件。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -57,6 +69,12 @@ struct MouseSectionView: View {
                     DeskBridgeStatusBadge(
                         text: state.accessibilityTrusted ? "辅助功能已授权" : "未授予辅助功能权限",
                         tint: state.accessibilityTrusted ? .teal : .orange,
+                        theme: theme
+                    )
+
+                    DeskBridgeStatusBadge(
+                        text: state.signingStatus.summaryText,
+                        tint: state.signingStatus.isAdHocSigned ? .secondary : .blue,
                         theme: theme
                     )
 
@@ -70,12 +88,28 @@ struct MouseSectionView: View {
                             state.openAccessibilitySettings()
                         }
                         .controlSize(.small)
+
+                        DeskBridgeActionButton("重置失效权限记录", theme: theme, role: .secondary) {
+                            state.resetAccessibilityPermissionRecord()
+                        }
+                        .controlSize(.small)
+
+                        DeskBridgeActionButton("重启 DeskBridge", theme: theme, role: .secondary) {
+                            state.relaunchApplication()
+                        }
+                        .controlSize(.small)
                     }
 
                     DeskBridgeActionButton("刷新权限", systemImage: "arrow.clockwise", theme: theme, role: .secondary) {
                         state.refreshAccessibilityPermission()
                     }
                     .controlSize(.small)
+                }
+
+                if !state.accessibilityTrusted && state.signingStatus.isAdHocSigned {
+                    Text("提示：当前应用为临时签名（Ad-hoc）。若您在系统设置里看到 DeskBridge 开关已是开启状态但仍显示未授权，通常是因为更新版本后旧授权哈希失效——请点击「重置失效权限记录」并在系统设置重新勾选后「重启 DeskBridge」。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
         }

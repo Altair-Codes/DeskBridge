@@ -45,9 +45,12 @@ enum MiniMaxColorAdvisorService {
     static func analyzeAndRecommend(
         preference: MiniMaxPreference,
         display: DisplayInfo,
+        displayPreference: DisplayPreference,
         frontmostAppName: String?,
         ambientReading: AmbientLightReading?,
-        userIntent: String
+        solarLocation: SolarLocationPreference,
+        userIntent: String,
+        now: Date = Date()
     ) async throws -> AIColorRecommendation {
         guard let apiKey = KeychainStore.loadAPIKey(), !apiKey.isEmpty else {
             throw MiniMaxAdvisorError.missingAPIKey
@@ -57,13 +60,25 @@ enum MiniMaxColorAdvisorService {
             throw MiniMaxAdvisorError.invalidEndpoint
         }
 
+        let currentKelvin = displayPreference.colorAdjustEnabled
+            ? displayPreference.colorTemperatureKelvin
+            : ColorTemperatureMath.neutralKelvin
+        let currentGamma = displayPreference.colorAdjustEnabled
+            ? displayPreference.gammaAdjust * displayPreference.imageAdjustment.gamma
+            : displayPreference.imageAdjustment.gamma
+
         let userPrompt = MiniMaxColorProtocol.buildUserPrompt(
             displayName: display.name,
             nativeResolution: display.nativeSummary,
             currentBrightness: display.brightness,
             frontmostAppName: frontmostAppName,
             ambientReading: ambientReading,
-            userIntent: userIntent
+            userIntent: userIntent,
+            now: now,
+            solarLocation: solarLocation,
+            currentKelvin: currentKelvin,
+            currentContrast: displayPreference.imageAdjustment.contrast,
+            currentGamma: currentGamma
         )
 
         let body = ChatCompletionRequest(

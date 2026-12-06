@@ -247,6 +247,111 @@ public struct EyeCareSchedulePreference: Codable, Equatable, Sendable {
     }
 }
 
+public struct SolarLocationPreference: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var cityName: String
+    public var latitude: Double
+    public var longitude: Double
+    public var nightTargetKelvin: Double
+    public var autoBrightnessEnabled: Bool
+    public var lastAutoLocatedAt: Date?
+
+    public init(
+        enabled: Bool = true,
+        cityName: String = SolarCityPreset.zhengzhou.name,
+        latitude: Double = SolarCityPreset.zhengzhou.latitude,
+        longitude: Double = SolarCityPreset.zhengzhou.longitude,
+        nightTargetKelvin: Double = 4800,
+        autoBrightnessEnabled: Bool = false,
+        lastAutoLocatedAt: Date? = nil
+    ) {
+        self.enabled = enabled
+        self.cityName = cityName
+        self.latitude = latitude
+        self.longitude = longitude
+        self.nightTargetKelvin = nightTargetKelvin
+        self.autoBrightnessEnabled = autoBrightnessEnabled
+        self.lastAutoLocatedAt = lastAutoLocatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, cityName, latitude, longitude, nightTargetKelvin, autoBrightnessEnabled, lastAutoLocatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        cityName = try c.decodeIfPresent(String.self, forKey: .cityName) ?? SolarCityPreset.zhengzhou.name
+        latitude = try c.decodeIfPresent(Double.self, forKey: .latitude) ?? SolarCityPreset.zhengzhou.latitude
+        longitude = try c.decodeIfPresent(Double.self, forKey: .longitude) ?? SolarCityPreset.zhengzhou.longitude
+        nightTargetKelvin = try c.decodeIfPresent(Double.self, forKey: .nightTargetKelvin) ?? 4800
+        autoBrightnessEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoBrightnessEnabled) ?? false
+        lastAutoLocatedAt = try c.decodeIfPresent(Date.self, forKey: .lastAutoLocatedAt)
+    }
+}
+
+public struct CameraCalibrationProfile: Codable, Equatable, Sendable {
+    public var cameraUniqueID: String
+    public var gainR: Double
+    public var gainG: Double
+    public var gainB: Double
+    public var referenceLuma: Double
+    public var calibratedAt: Date
+
+    public init(
+        cameraUniqueID: String,
+        gainR: Double,
+        gainG: Double,
+        gainB: Double,
+        referenceLuma: Double,
+        calibratedAt: Date = Date()
+    ) {
+        self.cameraUniqueID = cameraUniqueID
+        self.gainR = min(max(gainR, 0.65), 1.45)
+        self.gainG = min(max(gainG, 0.65), 1.45)
+        self.gainB = min(max(gainB, 0.65), 1.45)
+        self.referenceLuma = min(max(referenceLuma, 0.05), 0.95)
+        self.calibratedAt = calibratedAt
+    }
+}
+
+public enum AmbientSamplingMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case adaptiveBackoff
+    case manualOrWakeOnly
+
+    public var title: String {
+        switch self {
+        case .adaptiveBackoff: return "智能退避（仅环境变化时调整）"
+        case .manualOrWakeOnly: return "仅手动 / 唤醒时校准"
+        }
+    }
+}
+
+public struct AIAdaptationAnchor: Codable, Equatable, Sendable {
+    public var displayStorageKey: String
+    public var targetBrightness: Double
+    public var targetKelvin: Double
+    public var anchorAmbientLuma: Double?
+    public var anchorAmbientKelvin: Double?
+    public var appliedAt: Date
+
+    public init(
+        displayStorageKey: String,
+        targetBrightness: Double,
+        targetKelvin: Double,
+        anchorAmbientLuma: Double?,
+        anchorAmbientKelvin: Double?,
+        appliedAt: Date = Date()
+    ) {
+        self.displayStorageKey = displayStorageKey
+        self.targetBrightness = targetBrightness
+        self.targetKelvin = targetKelvin
+        self.anchorAmbientLuma = anchorAmbientLuma
+        self.anchorAmbientKelvin = anchorAmbientKelvin
+        self.appliedAt = appliedAt
+    }
+}
+
 public struct AmbientCameraPreference: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var autoBrightnessEnabled: Bool
@@ -255,15 +360,25 @@ public struct AmbientCameraPreference: Codable, Equatable, Sendable {
     public var preferredCameraUniqueID: String?
     public var brightnessSensitivity: Double
     public var trueToneStrength: Double
+    public var samplingMode: AmbientSamplingMode
+    public var allowCoolShiftAbove6500K: Bool
+    public var calibration: CameraCalibrationProfile?
+    public var aiAnchorByDisplay: [String: AIAdaptationAnchor]
+    public var manualBrightnessBiasByDisplay: [String: Double]
 
     public init(
         enabled: Bool = false,
         autoBrightnessEnabled: Bool = true,
         trueToneEnabled: Bool = true,
-        sampleIntervalSeconds: Int = 30,
+        sampleIntervalSeconds: Int = 60,
         preferredCameraUniqueID: String? = nil,
         brightnessSensitivity: Double = 1.0,
-        trueToneStrength: Double = 0.65
+        trueToneStrength: Double = 0.65,
+        samplingMode: AmbientSamplingMode = .adaptiveBackoff,
+        allowCoolShiftAbove6500K: Bool = false,
+        calibration: CameraCalibrationProfile? = nil,
+        aiAnchorByDisplay: [String: AIAdaptationAnchor] = [:],
+        manualBrightnessBiasByDisplay: [String: Double] = [:]
     ) {
         self.enabled = enabled
         self.autoBrightnessEnabled = autoBrightnessEnabled
@@ -272,10 +387,16 @@ public struct AmbientCameraPreference: Codable, Equatable, Sendable {
         self.preferredCameraUniqueID = preferredCameraUniqueID
         self.brightnessSensitivity = brightnessSensitivity
         self.trueToneStrength = trueToneStrength
+        self.samplingMode = samplingMode
+        self.allowCoolShiftAbove6500K = allowCoolShiftAbove6500K
+        self.calibration = calibration
+        self.aiAnchorByDisplay = aiAnchorByDisplay
+        self.manualBrightnessBiasByDisplay = manualBrightnessBiasByDisplay
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, autoBrightnessEnabled, trueToneEnabled, sampleIntervalSeconds, preferredCameraUniqueID, brightnessSensitivity, trueToneStrength
+        case samplingMode, allowCoolShiftAbove6500K, calibration, aiAnchorByDisplay, manualBrightnessBiasByDisplay
     }
 
     public init(from decoder: Decoder) throws {
@@ -283,10 +404,15 @@ public struct AmbientCameraPreference: Codable, Equatable, Sendable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         autoBrightnessEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoBrightnessEnabled) ?? true
         trueToneEnabled = try c.decodeIfPresent(Bool.self, forKey: .trueToneEnabled) ?? true
-        sampleIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .sampleIntervalSeconds) ?? 30
+        sampleIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .sampleIntervalSeconds) ?? 60
         preferredCameraUniqueID = try c.decodeIfPresent(String.self, forKey: .preferredCameraUniqueID)
         brightnessSensitivity = try c.decodeIfPresent(Double.self, forKey: .brightnessSensitivity) ?? 1.0
         trueToneStrength = try c.decodeIfPresent(Double.self, forKey: .trueToneStrength) ?? 0.65
+        samplingMode = try c.decodeIfPresent(AmbientSamplingMode.self, forKey: .samplingMode) ?? .adaptiveBackoff
+        allowCoolShiftAbove6500K = try c.decodeIfPresent(Bool.self, forKey: .allowCoolShiftAbove6500K) ?? false
+        calibration = try c.decodeIfPresent(CameraCalibrationProfile.self, forKey: .calibration)
+        aiAnchorByDisplay = try c.decodeIfPresent([String: AIAdaptationAnchor].self, forKey: .aiAnchorByDisplay) ?? [:]
+        manualBrightnessBiasByDisplay = try c.decodeIfPresent([String: Double].self, forKey: .manualBrightnessBiasByDisplay) ?? [:]
     }
 }
 
@@ -638,6 +764,7 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var showMenuBarIcon: Bool = true
     public var showDockIcon: Bool = false
     public var eyeCare: EyeCareSchedulePreference = EyeCareSchedulePreference()
+    public var solarLocation: SolarLocationPreference = SolarLocationPreference()
     public var ambientCamera: AmbientCameraPreference = AmbientCameraPreference()
     public var perAppColorRules: [PerAppColorRule] = []
     public var miniMax: MiniMaxPreference = MiniMaxPreference()
@@ -659,6 +786,7 @@ public struct Configuration: Codable, Equatable, Sendable {
         case showMenuBarIcon
         case showDockIcon
         case eyeCare
+        case solarLocation
         case ambientCamera
         case perAppColorRules
         case miniMax
@@ -693,6 +821,7 @@ public struct Configuration: Codable, Equatable, Sendable {
         showMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .showMenuBarIcon) ?? true
         showDockIcon = try container.decodeIfPresent(Bool.self, forKey: .showDockIcon) ?? false
         eyeCare = try container.decodeIfPresent(EyeCareSchedulePreference.self, forKey: .eyeCare) ?? EyeCareSchedulePreference()
+        solarLocation = try container.decodeIfPresent(SolarLocationPreference.self, forKey: .solarLocation) ?? SolarLocationPreference()
         ambientCamera = try container.decodeIfPresent(AmbientCameraPreference.self, forKey: .ambientCamera) ?? AmbientCameraPreference()
         perAppColorRules = try container.decodeIfPresent([PerAppColorRule].self, forKey: .perAppColorRules) ?? []
         miniMax = try container.decodeIfPresent(MiniMaxPreference.self, forKey: .miniMax) ?? MiniMaxPreference()

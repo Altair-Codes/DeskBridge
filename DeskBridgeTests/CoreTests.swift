@@ -1364,4 +1364,194 @@ extension CoreTests {
         XCTAssertEqual(parsed.gamma, 0.5, accuracy: 0.0001)
         XCTAssertEqual(parsed.gainBlue, 0.85, accuracy: 0.0001)
     }
+
+    func testCIEBradfordColorTemperatureNeutralWarmAndNoColdClip() {
+        let neutral = ColorTemperatureMath.rgbGain(forKelvin: 6500)
+        XCTAssertEqual(neutral.red, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(neutral.green, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(neutral.blue, 1.0, accuracy: 0.0001)
+
+        let warm = ColorTemperatureMath.rgbGain(forKelvin: 4500)
+        XCTAssertEqual(warm.red, 1.0, accuracy: 0.0001)
+        XCTAssertGreaterThan(warm.green, 0.78)
+        XCTAssertGreaterThan(warm.green, warm.blue)
+
+        let cool = ColorTemperatureMath.rgbGain(forKelvin: 8000)
+        XCTAssertEqual(cool.blue, 1.0, accuracy: 0.0001)
+        XCTAssertGreaterThan(cool.red, 0.82)
+    }
+
+    func testGammaLUTComposeOverVCGTAndInterpolation() {
+        let count = 256
+        let vcgtR = (0..<count).map { powf(Float($0) / Float(count - 1), 1.15) }
+        let vcgtG = (0..<count).map { powf(Float($0) / Float(count - 1), 1.05) }
+        let vcgtB = (0..<count).map { powf(Float($0) / Float(count - 1), 0.95) }
+        let baseline = GammaLUT(red: vcgtR, green: vcgtG, blue: vcgtB, isIdentity: false)
+
+        let identity = GammaLUT.identity(entries: count)
+        XCTAssertEqual(identity.composed(over: baseline), baseline)
+
+        let warmLUT = ColorTemperatureMath.buildGammaLUT(entries: count, brightness: 0.85, kelvin: 4800)
+        let composed = warmLUT.composed(over: baseline)
+        XCTAssertFalse(composed.isIdentity)
+        XCTAssertGreaterThan(composed.red[200], composed.blue[200])
+        for i in 1..<count {
+            XCTAssertGreaterThanOrEqual(composed.red[i], composed.red[i - 1])
+            XCTAssertGreaterThanOrEqual(composed.blue[i], composed.blue[i - 1])
+        }
+
+        let mid = GammaLUT.interpolated(from: identity, to: warmLUT, progress: 0.5)
+        XCTAssertEqual(Double(mid.blue[200]), (Double(identity.blue[200]) + Double(warmLUT.blue[200])) * 0.5, accuracy: 0.005)
+    }
+
+    func testNOAASolarScheduleZhengzhouWinterAndSummer() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+
+        let winterNoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 12, minute: 0))!
+        let winterSched = SolarLightingEngine.schedule(
+            for: winterNoon,
+            cityName: "郑州",
+            latitude: SolarCityPreset.zhengzhou.latitude,
+            longitude: SolarCityPreset.zhengzhou.longitude,
+            calendar: cal
+        )
+        XCTAssertEqual(winterSched.phase, .daylight)
+        XCTAssertEqual(winterSched.nightBlend, 0.0, accuracy: 0.001)
+        XCTAssertTrue((17 * 60 + 5 ... 17 * 60 + 25).contains(Int(winterSched.sunsetMinutes.rounded())))
+        XCTAssertTrue((17 * 60 + 35 ... 17 * 60 + 55).contains(Int(winterSched.civilDuskMinutes.rounded())))
+
+        let winterNight = cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 19, minute: 30))!
+        let nightTarget = SolarLightingEngine.lightingTarget(for: winterNight, location: SolarLocationPreference(), calendar: cal)
+        XCTAssertEqual(nightTarget.schedule.phase, .night)
+        XCTAssertEqual(nightTarget.schedule.nightBlend, 1.0, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(nightTarget.maxSafeKelvin, 5800.0)
+
+        let summerNoon = cal.date(from: DateComponents(year: 2026, month: 6, day: 21, hour: 12, minute: 0))!
+        let summerSched = SolarLightingEngine.schedule(
+            for: summerNoon,
+            cityName: "郑州",
+            latitude: SolarCityPreset.zhengzhou.latitude,
+            longitude: SolarCityPreset.zhengzhou.longitude,
+            calendar: cal
+        )
+        XCTAssertTrue((19 * 60 + 35 ... 19 * 60 + 58).contains(Int(summerSched.sunsetMinutes.rounded())))
+    }
+
+    func testAmbientCalibrationHysteresisAndFourStatePipelineWithAIAnchor() {
+        // 1. 摄像头中性校准归中
+        let profile = CameraCalibrationProfile(
+            cameraUniqueID: "usb-cam",
+            gainR: 1.15,
+            gainG: 1.05,
+            gainB: 0.85,
+            referenceLuma: 0.5
+        )
+        let calibrated = AmbientLightReading.fromRGB(meanR: 0.48, meanG: 0.52, meanB: 0.65, calibration: profile)
+        XCTAssertTrue(calibrated.isCalibrated)
+        XCTAssertLessThanOrEqual(calibrated.estimatedKelvin, 6600)
+
+        // 2. 滞回状态机：小抖动忽略、连续二次越界触发、剧变直通
+        var hysteresis = AmbientHysteresisState()
+        let r0 = AmbientLightReading(luma: 0.50, meanR: 0.5, meanG: 0.5, meanB: 0.5, estimatedKelvin: 6000)
+        XCTAssertTrue(hysteresis.ingest(r0).didChange)
+        let smallJitter = AmbientLightReading(luma: 0.55, meanR: 0.5, meanG: 0.5, meanB: 0.52, estimatedKelvin: 6180)
+        XCTAssertFalse(hysteresis.ingest(smallJitter).didChange)
+        let drift1 = AmbientLightReading(luma: 0.50, meanR: 0.55, meanG: 0.5, meanB: 0.42, estimatedKelvin: 5550)
+        XCTAssertFalse(hysteresis.ingest(drift1).didChange)
+        let drift2 = AmbientLightReading(luma: 0.50, meanR: 0.55, meanG: 0.5, meanB: 0.42, estimatedKelvin: 5500)
+        XCTAssertTrue(hysteresis.ingest(drift2).didChange)
+        let bigJump = AmbientLightReading(luma: 0.82, meanR: 0.8, meanG: 0.8, meanB: 0.8, estimatedKelvin: 6200)
+        XCTAssertTrue(hysteresis.ingest(bigJump).didChange)
+
+        // 3. 四态融合：AI 锚点下环境未偏离时不双重叠乘
+        var pref = DisplayPreference()
+        pref.colorAdjustEnabled = true
+        pref.colorTemperatureKelvin = 5200
+        let anchor = AIAdaptationAnchor(
+            displayStorageKey: "disp",
+            targetBrightness: 0.6,
+            targetKelvin: 5200,
+            anchorAmbientLuma: 0.50,
+            anchorAmbientKelvin: 5800
+        )
+        let ambientPref = AmbientCameraPreference(enabled: true, trueToneEnabled: true, trueToneStrength: 0.8)
+        let sameEnv = AmbientLightReading(luma: 0.50, meanR: 0.5, meanG: 0.5, meanB: 0.48, estimatedKelvin: 5800, isCalibrated: true)
+        let out = ColorPipelineEngine.resolve(
+            displayPreference: pref,
+            effectiveSoftwareBrightness: 1.0,
+            eyeCare: EyeCareSchedulePreference(enabled: false),
+            ambientCamera: ambientPref,
+            ambientReading: sameEnv,
+            frontmostBundleID: nil,
+            perAppRules: [],
+            solarLocation: SolarLocationPreference(enabled: false),
+            aiAnchor: anchor
+        )
+        XCTAssertEqual(out.ambientTrueToneGain, RGBGain(red: 1.0, green: 1.0, blue: 1.0))
+        XCTAssertEqual(out.source, .aiAnchoredTrueTone)
+    }
+
+    func testMouseScrollHighPrecisionMouseModifierZoomSubpixelAndShiftDirection() {
+        let pref = MouseScrollPreference(
+            enabled: true,
+            reverseVertical: true,
+            reverseHorizontal: false,
+            smoothScrolling: true,
+            stepSize: 32,
+            smoothDurationMs: 220,
+            speedMultiplier: 1.0,
+            shiftHorizontalScroll: true
+        )
+
+        // 有 scrollPhase 的真触控板放行
+        let realTrackpad = MouseScrollInput(
+            deltaY: -2,
+            deltaX: 0,
+            isContinuous: true,
+            isShiftPressed: false,
+            frontmostBundleID: nil,
+            scrollPhase: 2,
+            momentumPhase: 0,
+            pointDeltaX: 0,
+            pointDeltaY: -12
+        )
+        XCTAssertEqual(MouseScrollEngine.decide(input: realTrackpad, preference: pref), .passthrough)
+
+        // 无相位标志的高精度外接连续鼠标必须被接管并按像素反转
+        let highResMouse = MouseScrollInput(
+            deltaY: 1,
+            deltaX: 0,
+            isContinuous: true,
+            isShiftPressed: false,
+            frontmostBundleID: nil,
+            scrollPhase: 0,
+            momentumPhase: 0,
+            pointDeltaX: 0,
+            pointDeltaY: 15
+        )
+        XCTAssertEqual(MouseScrollEngine.decide(input: highResMouse, preference: pref), .smoothImpulse(deltaX: 0, deltaY: -15))
+
+        // Cmd/Ctrl 缩放保护放行
+        let zoomEvent = MouseScrollInput(
+            deltaY: 2,
+            deltaX: 0,
+            isContinuous: false,
+            isShiftPressed: false,
+            frontmostBundleID: nil,
+            isZoomModifierPressed: true
+        )
+        XCTAssertEqual(MouseScrollEngine.decide(input: zoomEvent, preference: pref), .passthrough)
+
+        // 亚像素余数累积器总整数位移守恒
+        var state = SmoothScrollState()
+        state.addImpulse(dx: 0, dy: 25)
+        var intSum: Int32 = 0
+        for _ in 0..<150 {
+            let s = state.step(dt: 0.012, durationMs: 220)
+            intSum += s.emitIntY
+            if s.isFinished { break }
+        }
+        XCTAssertEqual(intSum, 25)
+    }
 }

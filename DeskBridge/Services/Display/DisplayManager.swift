@@ -455,7 +455,7 @@ final class DisplayManager {
         ddcController.writeVCPImmediate(displayID: displayID, code: DDCController.vcpFactoryReset, value: 1, completion: completion)
     }
 
-    func applyResolvedColorOutput(_ output: EffectiveColorOutput, for display: DisplayInfo) {
+    func applyResolvedColorOutput(_ output: EffectiveColorOutput, for display: DisplayInfo, animated: Bool = false) {
         colorService.applyAppICCProfileIfNeeded(targetPath: output.preferredICCPath, for: display.id)
 
         let lutSignature = [
@@ -476,7 +476,7 @@ final class DisplayManager {
         } else {
             guard appliedColorSignature.removeValue(forKey: display.id) != nil else { return }
         }
-        colorService.applyEffectiveColorOutput(output, to: display.id)
+        colorService.applyEffectiveColorOutput(output, to: display.id, transitionDuration: animated ? 2.8 : 0)
     }
 
     func setRefreshOption(_ option: DisplayRefreshOption, for display: DisplayInfo) -> Bool {
@@ -797,7 +797,11 @@ final class DisplayManager {
 
     @discardableResult
     func selectColorProfile(_ profile: ColorProfileOption, for displayID: CGDirectDisplayID) -> Bool {
-        colorService.setProfile(url: profile.url, for: displayID)
+        let ok = colorService.setProfile(url: profile.url, for: displayID)
+        if ok {
+            appliedColorSignature.removeValue(forKey: displayID)
+        }
+        return ok
     }
 
     func applyColorAdjustment(for display: DisplayInfo, preference: DisplayPreference) {
