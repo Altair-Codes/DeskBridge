@@ -52,6 +52,8 @@ struct SettingsWindowView: View {
                         KeyboardSectionView()
                     case .mouse:
                         MouseSectionView()
+                    case .fans:
+                        FanControlSectionView()
                     case .settings:
                         AppSettingsSectionView()
                     }
@@ -129,7 +131,7 @@ struct SettingsWindowView: View {
             Text("欢迎使用 DeskBridge")
                 .font(.title.bold())
             Text("DeskBridge 是一款极致轻量的 macOS 菜单栏桌面外设控制中心，统一管理外接显示器、外接键盘与外接鼠标。")
-            Text("• 显示器：亮度（原生/DDC/软调光）、刷新率、ColorSync 色彩与通用 HiDPI 增强。\n• 键盘：外接键盘单键与可选组合快捷键自定义映射，带崩溃恢复日志。\n• 鼠标：外接鼠标独立反向滚轮、按需平滑滚动与应用例外（按需授权，不监听键盘）。\n• 极低内存：启动静默驻留菜单栏，关闭控台即释放可重建缓存。")
+            Text("• 显示器：亮度（原生/DDC/软调光）、刷新率、ColorSync 色彩与通用 HiDPI 增强。\n• 键盘：外接键盘单键与可选组合快捷键自定义映射，带崩溃恢复日志。\n• 鼠标：外接鼠标独立反向滚轮、按需平滑滚动与应用例外（按需授权，不监听键盘）。\n• 温控风扇：实时读取整机温度传感器与风扇转速，支持按温度曲线/恒定转速控温；MacBook Air 自动识别为仅监测。\n• 极低内存：启动静默驻留菜单栏，关闭控台即释放可重建缓存。")
                 .foregroundStyle(.secondary)
             HStack {
                 Spacer()

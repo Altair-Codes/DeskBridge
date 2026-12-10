@@ -10,6 +10,7 @@ enum SectionID: String, CaseIterable, Identifiable {
     case displays = "显示器"
     case keyboard = "键盘"
     case mouse = "鼠标"
+    case fans = "温控风扇"
     case settings = "设置"
 
     var id: String { rawValue }
@@ -19,6 +20,7 @@ enum SectionID: String, CaseIterable, Identifiable {
         case .displays: return "display"
         case .keyboard: return "keyboard"
         case .mouse: return "computermouse"
+        case .fans: return "fanblades"
         case .settings: return "gearshape"
         }
     }
@@ -61,6 +63,11 @@ final class AppState {
     var mouseMessage: String?
     var runningApps: [(name: String, bundleID: String)] = []
 
+    // 温控风扇状态
+    var fanSnapshot: FanThermalSnapshot = .empty
+    var fanBusy = false
+    var fanMessage: String?
+
     // 热更新状态
     var isCheckingUpdate = false
     var isDownloadingUpdate = false
@@ -100,6 +107,7 @@ final class AppState {
     @ObservationIgnored private var displayManager: DisplayManager?
     @ObservationIgnored private let mouseController = MouseScrollController()
     @ObservationIgnored private let shortcutController = KeyboardShortcutController()
+    @ObservationIgnored private var fanService: FanControlService?
     @ObservationIgnored private let updater = AppUpdater()
     @ObservationIgnored private let hiDPIConfirmationPanel = HiDPIConfirmationPanelController()
     @ObservationIgnored private let ambientCameraService = AmbientLightCameraService()
@@ -165,9 +173,16 @@ final class AppState {
                 self.autoApplyBlockedDevice = nil
                 self.refreshSolarSchedule()
                 self.refreshAll()
+                self.fanService?.handleSystemWake()
                 if self.configuration.singleKeyMappingEnabled {
                     self.scheduleRememberedKeyboardAutoApply()
                 }
+            }
+        }
+
+        fanService = FanControlService { [weak self] snapshot in
+            Task { @MainActor in
+                self?.fanSnapshot = snapshot
             }
         }
 
@@ -183,6 +198,7 @@ final class AppState {
         }
 
         refreshAll()
+        syncFanService(forceEvaluate: true)
         if configuration.singleKeyMappingEnabled {
             scheduleRememberedKeyboardAutoApply()
         } else {
@@ -321,6 +337,7 @@ final class AppState {
 
     func setSettingsWindowOpen(_ open: Bool) {
         isSettingsWindowOpen = open
+        syncFanService(forceEvaluate: open)
         if open {
             refreshAll()
             refreshAccessibilityPermission()
@@ -336,6 +353,7 @@ final class AppState {
 
     func setMenuPopoverOpen(_ open: Bool) {
         isMenuPopoverOpen = open
+        syncFanService(forceEvaluate: open)
         if open {
             refreshDisplays(probeDDC: true)
             refreshDevices()
@@ -403,6 +421,7 @@ final class AppState {
         }
         mouseController.shutdown()
         shortcutController.shutdown()
+        fanService?.shutdown(restoreAuto: configuration.fanControl.restoreAutoOnQuit)
         displayManager?.shutdownCleanup()
         return true
     }
@@ -2134,6 +2153,157 @@ final class AppState {
         saveConfiguration()
         availableRelease = nil
         updateStatusMessage = "已跳过 \(release.tagName)"
+    }
+
+    // MARK: - 温控风扇控制
+
+    var isFanControlSupported: Bool {
+        fanSnapshot.capability.isFanControlSupported
+    }
+
+    func refreshFanTelemetry() {
+        fanService?.refreshNow()
+    }
+
+    func installFanHelper() async {
+        guard isFanControlSupported, !fanBusy, let fanService else { return }
+        fanBusy = true
+        fanMessage = nil
+        defer { fanBusy = false }
+
+        do {
+            try await fanService.installHelper()
+            fanMessage = "温控特权助手已安装并激活。"
+        } catch {
+            fanMessage = error.localizedDescription
+        }
+    }
+
+    func uninstallFanHelper() async {
+        guard !fanBusy, let fanService else { return }
+        fanBusy = true
+        fanMessage = nil
+        defer { fanBusy = false }
+
+        do {
+            try await fanService.uninstallHelper()
+            configuration.fanControl.activePresetID = BuiltInFanPreset.auto.rawValue
+            configuration.fanControl.fanModes = [:]
+            saveConfiguration()
+            syncFanService(forceEvaluate: false)
+            fanMessage = "已恢复系统自动控温并卸载温控助手。"
+        } catch {
+            fanMessage = error.localizedDescription
+        }
+    }
+
+    func applyFanPreset(id: String) {
+        guard isFanControlSupported else { return }
+        fanMessage = nil
+        let fanCount = fanSnapshot.fans.count
+
+        if let builtIn = BuiltInFanPreset(rawValue: id) {
+            configuration.fanControl.activePresetID = builtIn.rawValue
+            configuration.fanControl.fanModes = builtIn.makeFanModes(fanCount: fanCount)
+        } else if let custom = configuration.fanControl.customPresets.first(where: { $0.id == id }) {
+            configuration.fanControl.activePresetID = custom.id
+            configuration.fanControl.fanModes = custom.fanModes
+        } else {
+            return
+        }
+
+        saveConfiguration()
+        syncFanService(forceEvaluate: true)
+    }
+
+    func setFanMode(_ mode: FanControlMode, forFanIndex fanIndex: Int, applyToAll: Bool = false) {
+        guard isFanControlSupported else { return }
+        fanMessage = nil
+
+        if applyToAll {
+            for fan in fanSnapshot.fans {
+                configuration.fanControl.setMode(mode, forFanIndex: fan.hardware.index)
+            }
+        } else {
+            configuration.fanControl.setMode(mode, forFanIndex: fanIndex)
+        }
+
+        if !configuration.fanControl.hasAnyActiveManualMode(fanCount: fanSnapshot.fans.count) {
+            configuration.fanControl.activePresetID = BuiltInFanPreset.auto.rawValue
+        } else {
+            configuration.fanControl.activePresetID = FanControlPreference.customPresetSentinelID
+        }
+
+        saveConfiguration()
+        syncFanService(forceEvaluate: true)
+    }
+
+    func restoreAllFansToAuto() {
+        guard isFanControlSupported else { return }
+        fanMessage = nil
+        configuration.fanControl.activePresetID = BuiltInFanPreset.auto.rawValue
+        var autoModes: [String: FanControlMode] = [:]
+        for fan in fanSnapshot.fans {
+            autoModes[String(fan.hardware.index)] = .auto
+        }
+        configuration.fanControl.fanModes = autoModes
+        saveConfiguration()
+        syncFanService(forceEvaluate: true)
+    }
+
+    func saveCustomFanPreset(name: String) {
+        guard isFanControlSupported else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        var snapshotModes: [String: FanControlMode] = [:]
+        for fan in fanSnapshot.fans {
+            snapshotModes[String(fan.hardware.index)] = configuration.fanControl.mode(forFanIndex: fan.hardware.index)
+        }
+
+        let preset = CustomFanPreset(name: trimmed, fanModes: snapshotModes)
+        configuration.fanControl.customPresets.append(preset)
+        configuration.fanControl.activePresetID = preset.id
+        saveConfiguration()
+    }
+
+    func deleteCustomFanPreset(id: String) {
+        configuration.fanControl.customPresets.removeAll { $0.id == id }
+        if configuration.fanControl.activePresetID == id {
+            configuration.fanControl.activePresetID = FanControlPreference.customPresetSentinelID
+        }
+        saveConfiguration()
+    }
+
+    func setFanRestoreAutoOnQuit(_ enabled: Bool) {
+        configuration.fanControl.restoreAutoOnQuit = enabled
+        saveConfiguration()
+    }
+
+    func setFanShowInMenuBar(_ enabled: Bool) {
+        configuration.fanControl.showInMenuBarPopover = enabled
+        saveConfiguration()
+    }
+
+    func sensorDisplayName(for sensorID: String) -> String {
+        if let match = fanSnapshot.sensors.first(where: { $0.id == sensorID }) {
+            return match.name
+        }
+        if sensorID == ThermalSensorID.cpuAverage {
+            return "CPU Core Average"
+        }
+        if sensorID == ThermalSensorID.gpuAverage {
+            return "GPU Clusters Average"
+        }
+        return sensorID
+    }
+
+    private func syncFanService(forceEvaluate: Bool) {
+        fanService?.updateState(
+            preference: configuration.fanControl,
+            isUIVisible: isSettingsWindowOpen || isMenuPopoverOpen,
+            forceEvaluate: forceEvaluate
+        )
     }
 
     // MARK: - 主题、引导与登录项

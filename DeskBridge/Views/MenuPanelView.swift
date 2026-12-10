@@ -34,6 +34,9 @@ struct MenuPanelView: View {
 
                     keyboardQuickCard(theme: theme)
                     mouseQuickCard(theme: theme)
+                    if state.configuration.fanControl.showInMenuBarPopover {
+                        fanQuickCard(theme: theme)
+                    }
                     footerRow(theme: theme)
                 }
                 .padding(14)
@@ -292,6 +295,85 @@ struct MenuPanelView: View {
                 }
             }
         }
+    }
+
+    private func fanQuickCard(theme: ResolvedTheme) -> some View {
+        let snapshot = state.fanSnapshot
+        let cpuText = snapshot.cpuAverageC.map { String(format: "%.0f°C", $0.rounded()) } ?? "--"
+        let rpmSummary: String = {
+            if snapshot.capability.isMacBookAir {
+                return "Air 仅监测"
+            }
+            if snapshot.fans.isEmpty {
+                return "无风扇"
+            }
+            return snapshot.fans.map { "\(Int($0.hardware.currentRPM.rounded())) RPM" }.joined(separator: " / ")
+        }()
+
+        return DeskBridgeCard(theme: theme) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("温控风扇", systemImage: "fanblades")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    DeskBridgeStatusBadge(
+                        text: "CPU \(cpuText)",
+                        tint: (snapshot.cpuAverageC ?? 0) >= 80 ? .orange : .teal,
+                        theme: theme
+                    )
+                    DeskBridgeStatusBadge(
+                        text: rpmSummary,
+                        tint: snapshot.capability.isMacBookAir ? .secondary : .blue,
+                        theme: theme
+                    )
+                }
+
+                if snapshot.capability.isFanControlSupported {
+                    HStack {
+                        Text("预设策略")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Menu {
+                            ForEach(BuiltInFanPreset.allCases) { preset in
+                                Button {
+                                    Task {
+                                        if preset != .auto && !state.fanSnapshot.helperStatus.isReady {
+                                            await state.installFanHelper()
+                                        }
+                                        if preset == .auto || state.fanSnapshot.helperStatus.isReady {
+                                            state.applyFanPreset(id: preset.rawValue)
+                                        }
+                                    }
+                                } label: {
+                                    if state.configuration.fanControl.activePresetID == preset.rawValue {
+                                        Label(preset.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(preset.title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(currentFanPresetTitle(), systemImage: "chevron.up.chevron.down")
+                                .font(.caption)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+            }
+        }
+    }
+
+    private func currentFanPresetTitle() -> String {
+        let activeID = state.configuration.fanControl.activePresetID
+        if let builtIn = BuiltInFanPreset(rawValue: activeID) {
+            return builtIn.title
+        }
+        if let custom = state.configuration.fanControl.customPresets.first(where: { $0.id == activeID }) {
+            return custom.name
+        }
+        return "自定义"
     }
 
     private func footerRow(theme: ResolvedTheme) -> some View {

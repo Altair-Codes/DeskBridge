@@ -769,6 +769,7 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var perAppColorRules: [PerAppColorRule] = []
     public var miniMax: MiniMaxPreference = MiniMaxPreference()
     public var update: UpdatePreference = UpdatePreference()
+    public var fanControl: FanControlPreference = FanControlPreference()
 
     public init() {}
 
@@ -791,6 +792,7 @@ public struct Configuration: Codable, Equatable, Sendable {
         case perAppColorRules
         case miniMax
         case update
+        case fanControl
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -826,6 +828,7 @@ public struct Configuration: Codable, Equatable, Sendable {
         perAppColorRules = try container.decodeIfPresent([PerAppColorRule].self, forKey: .perAppColorRules) ?? []
         miniMax = try container.decodeIfPresent(MiniMaxPreference.self, forKey: .miniMax) ?? MiniMaxPreference()
         update = try container.decodeIfPresent(UpdatePreference.self, forKey: .update) ?? UpdatePreference()
+        fanControl = try container.decodeIfPresent(FanControlPreference.self, forKey: .fanControl) ?? FanControlPreference()
     }
 }
 

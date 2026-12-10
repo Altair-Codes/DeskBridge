@@ -1555,3 +1555,181 @@ extension CoreTests {
         XCTAssertEqual(intSum, 25)
     }
 }
+extension CoreTests {
+    func testMacThermalClassifierDetectsAllMacBookAirVariantsAndFanlessHosts() {
+        // Intel MacBook Air
+        let intelAir = MacThermalClassifier.classify(modelIdentifier: "MacBookAir9,1", productName: "MacBook Air", fanCount: 1)
+        XCTAssertEqual(intelAir, .macBookAirReadOnly(modelDisplay: "MacBook Air"))
+        XCTAssertFalse(intelAir.isFanControlSupported)
+        XCTAssertTrue(intelAir.isMacBookAir)
+
+        // M1 / M2 / M3 / M4 / M5 Apple Silicon Air
+        for id in ["MacBookAir10,1", "Mac14,2", "Mac14,15", "Mac15,12", "Mac15,13", "Mac16,12", "Mac16,13", "Mac17,3", "Mac17,4"] {
+            let cap = MacThermalClassifier.classify(modelIdentifier: id, productName: nil, fanCount: 0)
+            XCTAssertTrue(cap.isMacBookAir, "Expected \(id) to classify as MacBook Air")
+            XCTAssertFalse(cap.isFanControlSupported)
+        }
+
+        // 未来新款仅靠 productName 含 "Air" 识别
+        let futureAir = MacThermalClassifier.classify(modelIdentifier: "Mac19,8", productName: "MacBook Air (15-inch, M6)", fanCount: 0)
+        XCTAssertTrue(futureAir.isMacBookAir)
+        XCTAssertFalse(futureAir.isFanControlSupported)
+
+        // MacBook Pro (Mac15,7) 带 2 风扇支持控制
+        let pro = MacThermalClassifier.classify(modelIdentifier: "Mac15,7", productName: "MacBook Pro (16-inch, Nov 2023)", fanCount: 2)
+        XCTAssertEqual(pro, .supported(fanCount: 2))
+        XCTAssertTrue(pro.isFanControlSupported)
+        XCTAssertFalse(pro.isMacBookAir)
+
+        // 非 Air 但无风扇
+        let fanlessOther = MacThermalClassifier.classify(modelIdentifier: "Mac15,7", productName: "Custom Host", fanCount: 0)
+        XCTAssertEqual(fanlessOther, .noFansDetected(modelDisplay: "Custom Host"))
+        XCTAssertFalse(fanlessOther.isFanControlSupported)
+    }
+
+    func testFanControlCurveMathInterpolationClampingAndSafetyOverrides() {
+        let minRPM = 1350.0
+        let maxRPM = 5350.0
+
+        // 自动模式不产生目标转速
+        XCTAssertNil(
+            FanControlCurveMath.computeTargetRPM(
+                mode: .auto,
+                minRPM: minRPM,
+                maxRPM: maxRPM,
+                sensorTempC: 70,
+                maxCoreTempC: 70
+            ).targetRPM
+        )
+
+        // 恒定转速钳位
+        let clampedLow = FanControlCurveMath.computeTargetRPM(
+            mode: .constant(rpm: 200),
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: nil,
+            maxCoreTempC: 50
+        )
+        XCTAssertEqual(clampedLow.targetRPM, minRPM)
+
+        let clampedHigh = FanControlCurveMath.computeTargetRPM(
+            mode: .constant(rpm: 9999),
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: nil,
+            maxCoreTempC: 50
+        )
+        XCTAssertEqual(clampedHigh.targetRPM, maxRPM)
+
+        // 传感器线性温控插值
+        let curve = FanControlMode.sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 40, maxTempC: 80)
+        XCTAssertEqual(
+            FanControlCurveMath.computeTargetRPM(mode: curve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 35, maxCoreTempC: 35).targetRPM,
+            minRPM
+        )
+        XCTAssertEqual(
+            FanControlCurveMath.computeTargetRPM(mode: curve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 60, maxCoreTempC: 60).targetRPM,
+            3350
+        )
+        XCTAssertEqual(
+            FanControlCurveMath.computeTargetRPM(mode: curve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 85, maxCoreTempC: 85).targetRPM,
+            maxRPM
+        )
+
+        // 温度区间至少保持 5°C 跨度
+        let norm = FanControlCurveMath.normalizeTempBounds(startTempC: 79, maxTempC: 80)
+        XCTAssertGreaterThanOrEqual(norm.max - norm.start, FanControlCurveMath.minTempSpanC)
+
+        // 核心 >= 98°C 触发过热全速保护
+        let overheat = FanControlCurveMath.computeTargetRPM(
+            mode: .constant(rpm: 1500),
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: 45,
+            maxCoreTempC: 98
+        )
+        XCTAssertEqual(overheat.targetRPM, maxRPM)
+        XCTAssertTrue(overheat.isSafetyOverride)
+
+        // 传感器连续 3 次失效触发全速保护
+        let sensorFail = FanControlCurveMath.computeTargetRPM(
+            mode: curve,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: nil,
+            maxCoreTempC: 55,
+            sensorFailureTicks: 3
+        )
+        XCTAssertEqual(sensorFail.targetRPM, maxRPM)
+        XCTAssertTrue(sensorFail.isSafetyOverride)
+    }
+
+    func testFanControlEMASmoothingDeadbandAndSMCEncoding() {
+        // EMA 平滑
+        let s1 = FanControlCurveMath.smoothTemperature(previous: nil, current: 50)
+        XCTAssertEqual(s1, 50)
+        let s2 = FanControlCurveMath.smoothTemperature(previous: s1, current: 60, alpha: 0.35)
+        XCTAssertEqual(s2, 53.5, accuracy: 0.001)
+
+        // 死区判断
+        XCTAssertTrue(FanControlCurveMath.shouldCommitRPMWrite(targetRPM: 2000, lastAppliedRPM: nil, minRPM: 1350, maxRPM: 5350))
+        XCTAssertFalse(FanControlCurveMath.shouldCommitRPMWrite(targetRPM: 2030, lastAppliedRPM: 2000, minRPM: 1350, maxRPM: 5350))
+        XCTAssertTrue(FanControlCurveMath.shouldCommitRPMWrite(targetRPM: 2050, lastAppliedRPM: 2000, minRPM: 1350, maxRPM: 5350))
+        XCTAssertTrue(FanControlCurveMath.shouldCommitRPMWrite(targetRPM: 1350, lastAppliedRPM: 1370, minRPM: 1350, maxRPM: 5350))
+
+        // flt / fpe2 / sp78 / ui8 / ui16 编解码
+        let fltBytes = FanControlCurveMath.encodeSMCRPMValue(rpm: 2400.0, type: "flt ")
+        XCTAssertNotNil(fltBytes)
+        XCTAssertEqual(FanControlCurveMath.parseSMCFloatValue(type: "flt ", bytes: fltBytes!) ?? 0, 2400.0, accuracy: 0.01)
+
+        let fpe2Bytes = FanControlCurveMath.encodeSMCRPMValue(rpm: 1350.25, type: "fpe2")
+        XCTAssertEqual(fpe2Bytes, [0x15, 0x19])
+        XCTAssertEqual(FanControlCurveMath.parseSMCFloatValue(type: "fpe2", bytes: fpe2Bytes!) ?? 0, 1350.25, accuracy: 0.01)
+
+        XCTAssertEqual(FanControlCurveMath.parseSMCFloatValue(type: "sp78", bytes: [0x2d, 0x80]) ?? 0, 45.5, accuracy: 0.01)
+        XCTAssertEqual(FanControlCurveMath.parseSMCFloatValue(type: "ui8 ", bytes: [2]), 2)
+        XCTAssertEqual(FanControlCurveMath.parseSMCFloatValue(type: "ui16", bytes: [0x01, 0x00]), 256)
+    }
+
+    func testConfigurationRoundTripWithFanControlAndV3BackwardCompatibility() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("configuration.json")
+
+        // 旧版 v3（无 fanControl 字段）应无损解码出默认温控配置
+        let legacyV3 = """
+        {
+          "schemaVersion": 3,
+          "onboardingComplete": true,
+          "preferredMode": "unchanged"
+        }
+        """
+        try Data(legacyV3.utf8).write(to: url)
+        let store = ConfigurationStore(url: url)
+        let loadedLegacy = try store.load()
+        XCTAssertEqual(loadedLegacy.fanControl, FanControlPreference())
+
+        // 完整往返序列化
+        var config = Configuration()
+        config.fanControl = FanControlPreference(
+            activePresetID: "custom-1",
+            fanModes: [
+                "0": .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 42, maxTempC: 78),
+                "1": .constant(rpm: 2800)
+            ],
+            customPresets: [
+                CustomFanPreset(
+                    id: "custom-1",
+                    name: "编译强冷",
+                    fanModes: ["0": .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 42, maxTempC: 78)]
+                )
+            ],
+            restoreAutoOnQuit: false,
+            showInMenuBarPopover: false
+        )
+        try store.save(config)
+        let reloaded = try store.load()
+        XCTAssertEqual(reloaded, config)
+    }
+}

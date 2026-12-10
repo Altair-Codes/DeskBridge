@@ -31,6 +31,7 @@ struct OverviewSectionView: View {
                     displaySummaryCard(theme: theme)
                     keyboardSummaryCard(theme: theme)
                     mouseSummaryCard(theme: theme)
+                    fanSummaryCard(theme: theme)
                     systemFootprintCard(theme: theme)
                 }
             }
@@ -173,6 +174,56 @@ struct OverviewSectionView: View {
 
                     DeskBridgeActionButton("进入鼠标设置", theme: theme, role: .secondary) {
                         state.selection = .mouse
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func fanSummaryCard(theme: ResolvedTheme) -> some View {
+        let snapshot = state.fanSnapshot
+
+        return DeskBridgeCard(theme: theme) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("温控与风扇", systemImage: "fanblades")
+                        .font(.headline)
+                    Spacer()
+                    if snapshot.capability.isMacBookAir {
+                        DeskBridgeStatusBadge(text: "Air 只读监测", tint: .teal, theme: theme)
+                    } else if snapshot.capability.isFanControlSupported {
+                        let anyManual = state.configuration.fanControl.hasAnyActiveManualMode(fanCount: snapshot.fans.count)
+                        DeskBridgeStatusBadge(
+                            text: anyManual ? "自定义温控中" : "系统自动",
+                            tint: anyManual ? .blue : .green,
+                            theme: theme
+                        )
+                    } else {
+                        DeskBridgeStatusBadge(text: "无风扇", tint: .secondary, theme: theme)
+                    }
+                }
+
+                let cpuLine = snapshot.cpuAverageC.map { String(format: "CPU 均温 %.0f°C", $0.rounded()) } ?? "CPU 温度采样中"
+                let fanLine: String = {
+                    if snapshot.capability.isMacBookAir {
+                        return "无风扇机型，自动禁用转速控制"
+                    }
+                    if snapshot.fans.isEmpty {
+                        return "未检测到机械风扇"
+                    }
+                    return snapshot.fans.map { "\($0.hardware.name) \(Int($0.hardware.currentRPM.rounded())) RPM" }.joined(separator: " · ")
+                }()
+
+                Text("\(cpuLine) · \(fanLine)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+
+                HStack {
+                    Spacer()
+                    DeskBridgeActionButton("进入温控风扇", theme: theme, role: .secondary) {
+                        state.selection = .fans
                     }
                     .controlSize(.small)
                 }

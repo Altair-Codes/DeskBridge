@@ -51,6 +51,21 @@ else
   xcrun lipo -create "$CLT_WORK/DeskBridge-x86_64" "$CLT_WORK/DeskBridge-arm64" -output "$APP_PATH/Contents/MacOS/DeskBridge"
   xcrun lipo "$APP_PATH/Contents/MacOS/DeskBridge" -verify_arch x86_64 arm64
 
+  HELPER_SRC="$ROOT_DIR/DeskBridge/Helper/DeskBridgeFanHelper.c"
+  if [ -f "$HELPER_SRC" ]; then
+    echo "    Compiling DeskBridgeFanHelper (universal)..."
+    mkdir -p "$APP_PATH/Contents/Helpers"
+    for ARCH in x86_64 arm64; do
+      xcrun clang -std=c11 -O2 -target "${ARCH}-apple-macosx15.0" \
+        -framework IOKit -framework CoreFoundation \
+        -o "$CLT_WORK/DeskBridgeFanHelper-${ARCH}" \
+        "$HELPER_SRC"
+    done
+    xcrun lipo -create "$CLT_WORK/DeskBridgeFanHelper-x86_64" "$CLT_WORK/DeskBridgeFanHelper-arm64" \
+      -output "$APP_PATH/Contents/Helpers/DeskBridgeFanHelper"
+    chmod 755 "$APP_PATH/Contents/Helpers/DeskBridgeFanHelper"
+  fi
+
   cp "$PLIST_PATH" "$APP_PATH/Contents/Info.plist"
   PLIST_BIN="/usr/libexec/PlistBuddy"
   "$PLIST_BIN" -c 'Set :CFBundleIdentifier com.songh.deskbridge' "$APP_PATH/Contents/Info.plist"
