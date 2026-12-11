@@ -102,6 +102,7 @@ final class AppState {
     private var configurationWritable = true
     private var wakeObserver: NSObjectProtocol?
     private var becomeActiveObserver: NSObjectProtocol?
+    private var accessibilityChangeObserver: NSObjectProtocol?
 
     @ObservationIgnored private var deviceManager: KeyboardDeviceManager?
     @ObservationIgnored private var displayManager: DisplayManager?
@@ -194,6 +195,17 @@ final class AppState {
             Task { @MainActor in
                 self?.refreshAccessibilityPermission()
                 self?.refreshSolarSchedule()
+            }
+        }
+
+        accessibilityChangeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.accessibility.api"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
+                self?.refreshAccessibilityPermission()
             }
         }
 

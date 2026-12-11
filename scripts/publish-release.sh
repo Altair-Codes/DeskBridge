@@ -10,6 +10,7 @@ TAG="v${VERSION}"
 DIST_DIR="$ROOT_DIR/dist"
 
 echo "==> [1/4] 执行全量测试、Release 打包、DMG/ZIP 生成与 20 秒 < 100 MB 压测..."
+export DESKBRIDGE_REQUIRE_PERSISTENT_SIGNING="${DESKBRIDGE_REQUIRE_PERSISTENT_SIGNING:-1}"
 chmod +x "$ROOT_DIR/scripts/stress-benchmark.sh" "$ROOT_DIR/scripts/release.sh"
 "$ROOT_DIR/scripts/stress-benchmark.sh"
 

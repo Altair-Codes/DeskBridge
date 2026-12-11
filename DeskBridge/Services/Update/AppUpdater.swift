@@ -200,6 +200,17 @@ final class AppUpdater {
         let stageRoot = stagedAppURL.deletingLastPathComponent().deletingLastPathComponent()
         let backupURL = stageRoot.appendingPathComponent("DeskBridge-backup.app")
         let scriptURL = stageRoot.appendingPathComponent("apply-update.sh")
+        let signingStatus = CodeSigningDiagnostics.inspectCurrentProcess()
+        let preferredLocalCert: String = {
+            guard !signingStatus.isAdHocSigned,
+                  let authority = signingStatus.signingAuthority,
+                  !authority.isEmpty,
+                  !authority.hasPrefix("Developer ID Application"),
+                  !authority.hasPrefix("Apple ") else {
+                return ""
+            }
+            return authority
+        }()
 
         let script = """
         #!/bin/zsh
@@ -208,6 +219,7 @@ final class AppUpdater {
         SOURCE="\(escapeShell(stagedAppURL.path))"
         BACKUP="\(escapeShell(backupURL.path))"
         STAGE_ROOT="\(escapeShell(stageRoot.path))"
+        PREFERRED_LOCAL_CERT="\(escapeShell(preferredLocalCert))"
         PID=\(pid)
 
         for _ in {1..100}; do
@@ -223,6 +235,21 @@ final class AppUpdater {
         fi
         if /usr/bin/ditto "$SOURCE" "$TARGET"; then
           /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+          if /usr/bin/codesign -dv "$TARGET" 2>&1 | /usr/bin/grep -q '^Signature=adhoc$'; then
+            IDENTITIES="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null || true)"
+            LOCAL_CERT=""
+            for CANDIDATE in "$PREFERRED_LOCAL_CERT" "DeskBridge Local Signing"; do
+              [ -z "$CANDIDATE" ] && continue
+              LOCAL_CERT="$(printf '%s\n' "$IDENTITIES" | /usr/bin/grep -F "\\"$CANDIDATE\\"" | /usr/bin/head -n 1 | /usr/bin/awk '{print $2}' || true)"
+              [ -n "$LOCAL_CERT" ] && break
+            done
+            if [ -n "$LOCAL_CERT" ]; then
+              if [ -f "$TARGET/Contents/Helpers/DeskBridgeFanHelper" ]; then
+                /usr/bin/codesign --force --timestamp=none --identifier "com.songh.deskbridge.fanhelper" --sign "$LOCAL_CERT" "$TARGET/Contents/Helpers/DeskBridgeFanHelper" >/dev/null 2>&1 || true
+              fi
+              /usr/bin/codesign --force --timestamp=none --sign "$LOCAL_CERT" "$TARGET" >/dev/null 2>&1 || true
+            fi
+          fi
           open -n "$TARGET"
           rm -rf "$STAGE_ROOT"
         else
@@ -360,6 +387,10 @@ final class AppUpdater {
     }
 
     private func escapeShell(_ path: String) -> String {
-        path.replacingOccurrences(of: "\"", with: "\\\"")
+        path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "$", with: "\\$")
+            .replacingOccurrences(of: "`", with: "\\`")
     }
 }

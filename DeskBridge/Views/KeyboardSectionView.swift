@@ -305,6 +305,12 @@ struct KeyboardSectionView: View {
                         theme: theme
                     )
 
+                    DeskBridgeStatusBadge(
+                        text: state.signingStatus.summaryText,
+                        tint: state.signingStatus.preservesPermissionsAcrossUpdates ? .blue : .secondary,
+                        theme: theme
+                    )
+
                     if !state.accessibilityTrusted {
                         DeskBridgeActionButton("请求授权", theme: theme, role: .primary) {
                             state.requestAccessibilityPermission()
@@ -315,12 +321,34 @@ struct KeyboardSectionView: View {
                             state.openAccessibilitySettings()
                         }
                         .controlSize(.small)
+
+                        DeskBridgeActionButton("重置失效权限记录", theme: theme, role: .secondary) {
+                            state.resetAccessibilityPermissionRecord()
+                        }
+                        .controlSize(.small)
+
+                        DeskBridgeActionButton("重启 DeskBridge", theme: theme, role: .secondary) {
+                            state.relaunchApplication()
+                        }
+                        .controlSize(.small)
                     }
 
                     DeskBridgeActionButton("刷新权限", systemImage: "arrow.clockwise", theme: theme, role: .secondary) {
                         state.refreshAccessibilityPermission()
                     }
                     .controlSize(.small)
+                }
+
+                if !state.accessibilityTrusted {
+                    if !state.signingStatus.preservesPermissionsAcrossUpdates {
+                        Text("提示：当前应用为临时签名（Ad-hoc），每次更新后旧授权哈希会失效。可运行项目脚本 ./scripts/setup-signing-cert.sh 配置持久签名证书；若系统设置开关已开启但仍未生效，请点击「重置失效权限记录」并重新勾选后「重启 DeskBridge」。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("提示：当前应用已启用持久证书签名，授权一次后今后更新将自动保留权限。若您刚从旧版临时签名升级且系统设置开关已开启但仍未生效，请点击一次「重置失效权限记录」并重新勾选。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 // 生效范围切换

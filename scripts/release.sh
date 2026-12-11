@@ -26,6 +26,8 @@ if xcodebuild -version >/dev/null 2>&1; then
     -scheme DeskBridge \
     -configuration Release \
     -derivedDataPath "$BUILD_DIR" \
+    CODE_SIGN_STYLE=Manual \
+    CODE_SIGN_IDENTITY=- \
     clean build
 else
   echo "    (Xcode unavailable, falling back to CommandLineTools universal swiftc build)"
@@ -89,42 +91,87 @@ for kind, size in ((b'icp4', 16), (b'icp5', 32), (b'icp6', 64),
 content = b''.join(chunks)
 pathlib.Path(sys.argv[2]).write_bytes(b'icns' + struct.pack('>I', len(content) + 8) + content)
 PY
-
-  resolve_signing_identity() {
-    if [ -n "${DESKBRIDGE_CODESIGN_IDENTITY:-}" ]; then
-      printf '%s\n' "$DESKBRIDGE_CODESIGN_IDENTITY"
-      return
-    fi
-    local identities=""
-    local matched=""
-    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    for candidate in "DeskBridge Local Signing" "Developer ID Application" "Apple Development"; do
-      matched="$(printf '%s\n' "$identities" | grep -F "$candidate" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
-      if [ -n "$matched" ]; then
-        printf '%s\n' "$matched"
-        return
-      fi
-    done
-    printf '%s\n' "-"
-  }
-
-  SIGN_IDENTITY="$(resolve_signing_identity)"
-  if [ "$SIGN_IDENTITY" = "-" ]; then
-    echo "    [提示] 当前未发现持久代码签名证书，回退为临时 Ad-hoc 签名 (-)。"
-    echo "           每次重编会变更 CDHash 导致辅助功能需重新勾选；可在「钥匙串访问」创建名为 \"DeskBridge Local Signing\" 的代码签名证书或设置 DESKBRIDGE_CODESIGN_IDENTITY。"
-    codesign --force --sign - "$APP_PATH"
-  elif [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
-    echo "    使用持久代码签名证书 (Hardened Runtime): $SIGN_IDENTITY"
-    codesign --force --deep --options runtime --sign "$SIGN_IDENTITY" "$APP_PATH"
-  else
-    echo "    使用持久代码签名证书: $SIGN_IDENTITY"
-    codesign --force --deep --timestamp=none --sign "$SIGN_IDENTITY" "$APP_PATH"
-  fi
-  codesign --verify --deep --strict "$APP_PATH"
 fi
 
 if [ ! -d "$APP_PATH" ]; then
   echo "Error: DeskBridge.app not found at $APP_PATH"
+  exit 1
+fi
+
+resolve_signing_identity() {
+  local identities=""
+  local matched_line=""
+  local sha1=""
+  local label=""
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+  if [ -n "${DESKBRIDGE_CODESIGN_IDENTITY:-}" ]; then
+    local requested="$DESKBRIDGE_CODESIGN_IDENTITY"
+    matched_line="$(printf '%s\n' "$identities" | grep -F "\"$requested\"" | head -n 1 || true)"
+    if [ -z "$matched_line" ]; then
+      matched_line="$(printf '%s\n' "$identities" | grep -F "$requested" | head -n 1 || true)"
+    fi
+    if [ -n "$matched_line" ]; then
+      sha1="$(printf '%s\n' "$matched_line" | awk '{print $2}')"
+      label="$(printf '%s\n' "$matched_line" | sed -E 's/.*"([^"]+)".*/\1/')"
+      printf '%s\t%s\n' "$sha1" "$label"
+      return
+    fi
+    printf '%s\t%s\n' "$requested" "$requested"
+    return
+  fi
+
+  for candidate in "Developer ID Application" "DeskBridge Local Signing" "Apple Development"; do
+    matched_line="$(printf '%s\n' "$identities" | grep -F "$candidate" | head -n 1 || true)"
+    if [ -n "$matched_line" ]; then
+      sha1="$(printf '%s\n' "$matched_line" | awk '{print $2}')"
+      label="$(printf '%s\n' "$matched_line" | sed -E 's/.*"([^"]+)".*/\1/')"
+      printf '%s\t%s\n' "$sha1" "$label"
+      return
+    fi
+  done
+  printf '%s\t%s\n' "-" "Ad-hoc"
+}
+
+SIGN_RESOLVED="$(resolve_signing_identity)"
+SIGN_IDENTITY="${SIGN_RESOLVED%%$'\t'*}"
+SIGN_LABEL="${SIGN_RESOLVED#*$'\t'}"
+HELPER_BIN="$APP_PATH/Contents/Helpers/DeskBridgeFanHelper"
+
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  if [ "${DESKBRIDGE_REQUIRE_PERSISTENT_SIGNING:-0}" = "1" ] && [ "${DESKBRIDGE_ALLOW_ADHOC:-0}" != "1" ]; then
+    echo "Error: 未检测到受信任的持久代码签名证书，已阻止生成 Ad-hoc 发布包。"
+    echo "       请先运行 ./scripts/setup-signing-cert.sh 初始化「DeskBridge Local Signing」，"
+    echo "       或设置 DESKBRIDGE_CODESIGN_IDENTITY（若确需临时测试可设置 DESKBRIDGE_ALLOW_ADHOC=1）。"
+    exit 1
+  fi
+  echo "    [警告] 当前未发现持久代码签名证书，回退为临时 Ad-hoc 签名 (-)。"
+  echo "           每次更新会变更 CDHash 导致辅助功能需重新勾选！"
+  echo "           请运行 ./scripts/setup-signing-cert.sh 创建持久签名证书或设置 DESKBRIDGE_CODESIGN_IDENTITY。"
+  if [ -f "$HELPER_BIN" ]; then
+    codesign --force --identifier "com.songh.deskbridge.fanhelper" --sign - "$HELPER_BIN"
+  fi
+  codesign --force --sign - "$APP_PATH"
+elif [[ "$SIGN_LABEL" == Developer\ ID\ Application* ]]; then
+  echo "    使用持久代码签名证书 (Hardened Runtime): $SIGN_LABEL ($SIGN_IDENTITY)"
+  if [ -f "$HELPER_BIN" ]; then
+    codesign --force --options runtime --timestamp --identifier "com.songh.deskbridge.fanhelper" --sign "$SIGN_IDENTITY" "$HELPER_BIN"
+  fi
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_PATH"
+else
+  echo "    使用持久代码签名证书: $SIGN_LABEL ($SIGN_IDENTITY)"
+  if [ -f "$HELPER_BIN" ]; then
+    codesign --force --timestamp=none --identifier "com.songh.deskbridge.fanhelper" --sign "$SIGN_IDENTITY" "$HELPER_BIN"
+  fi
+  codesign --force --timestamp=none --sign "$SIGN_IDENTITY" "$APP_PATH"
+fi
+
+echo "==> Verifying code signature..."
+codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+DESIGNATED_REQ="$(codesign -d -r - "$APP_PATH" 2>&1 || true)"
+printf '%s\n' "$DESIGNATED_REQ"
+if [ "$SIGN_IDENTITY" != "-" ] && printf '%s\n' "$DESIGNATED_REQ" | grep -qi "cdhash"; then
+  echo "Error: 持久证书签名后 Designated Requirement 仍包含 cdhash，权限将在更新后失效！"
   exit 1
 fi
 

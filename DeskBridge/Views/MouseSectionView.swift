@@ -74,7 +74,7 @@ struct MouseSectionView: View {
 
                     DeskBridgeStatusBadge(
                         text: state.signingStatus.summaryText,
-                        tint: state.signingStatus.isAdHocSigned ? .secondary : .blue,
+                        tint: state.signingStatus.preservesPermissionsAcrossUpdates ? .blue : .secondary,
                         theme: theme
                     )
 
@@ -106,10 +106,16 @@ struct MouseSectionView: View {
                     .controlSize(.small)
                 }
 
-                if !state.accessibilityTrusted && state.signingStatus.isAdHocSigned {
-                    Text("提示：当前应用为临时签名（Ad-hoc）。若您在系统设置里看到 DeskBridge 开关已是开启状态但仍显示未授权，通常是因为更新版本后旧授权哈希失效——请点击「重置失效权限记录」并在系统设置重新勾选后「重启 DeskBridge」。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                if !state.accessibilityTrusted {
+                    if !state.signingStatus.preservesPermissionsAcrossUpdates {
+                        Text("提示：当前应用为临时签名（Ad-hoc），每次更新后旧授权哈希会失效。可运行项目脚本 ./scripts/setup-signing-cert.sh 配置持久签名证书；若系统设置开关已开启但仍未生效，请点击「重置失效权限记录」并重新勾选后「重启 DeskBridge」。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("提示：当前应用已启用持久证书签名，授权一次后今后更新将自动保留权限。若您刚从旧版临时签名升级且系统设置开关已开启但仍未生效，请点击一次「重置失效权限记录」并重新勾选。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

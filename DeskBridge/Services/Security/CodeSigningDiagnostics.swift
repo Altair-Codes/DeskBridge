@@ -6,6 +6,16 @@ struct CodeSigningStatus: Equatable, Sendable {
     let isAdHocSigned: Bool
     let signingAuthority: String?
     let cdHashShort: String?
+    let designatedRequirement: String?
+
+    var preservesPermissionsAcrossUpdates: Bool {
+        guard !isAdHocSigned else { return false }
+        if let designatedRequirement,
+           designatedRequirement.localizedCaseInsensitiveContains("cdhash") {
+            return false
+        }
+        return true
+    }
 
     var summaryText: String {
         if isAdHocSigned {
@@ -31,12 +41,12 @@ enum CodeSigningDiagnostics {
     static func inspectCurrentProcess() -> CodeSigningStatus {
         var code: SecCode?
         guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let secCode = code else {
-            return CodeSigningStatus(isAdHocSigned: true, signingAuthority: nil, cdHashShort: nil)
+            return CodeSigningStatus(isAdHocSigned: true, signingAuthority: nil, cdHashShort: nil, designatedRequirement: nil)
         }
 
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(secCode, SecCSFlags(), &staticCode) == errSecSuccess, let sCode = staticCode else {
-            return CodeSigningStatus(isAdHocSigned: true, signingAuthority: nil, cdHashShort: nil)
+            return CodeSigningStatus(isAdHocSigned: true, signingAuthority: nil, cdHashShort: nil, designatedRequirement: nil)
         }
 
         var infoCF: CFDictionary?
@@ -46,7 +56,7 @@ enum CodeSigningDiagnostics {
             &infoCF
         )
         guard status == errSecSuccess, let info = infoCF as? [String: Any] else {
-            return CodeSigningStatus(isAdHocSigned: true, signingAuthority: nil, cdHashShort: nil)
+            return CodeSigningStatus(isAdHocSigned: true, signingAuthority: nil, cdHashShort: nil, designatedRequirement: nil)
         }
 
         let flags = (info[kSecCodeInfoFlags as String] as? UInt32) ?? 0
@@ -68,10 +78,20 @@ enum CodeSigningDiagnostics {
             cdHashShort = uniqueData.prefix(6).map { String(format: "%02x", $0) }.joined()
         }
 
+        var designatedRequirement: String?
+        var req: SecRequirement?
+        if SecCodeCopyDesignatedRequirement(sCode, SecCSFlags(), &req) == errSecSuccess, let req {
+            var reqCF: CFString?
+            if SecRequirementCopyString(req, SecCSFlags(), &reqCF) == errSecSuccess {
+                designatedRequirement = reqCF as String?
+            }
+        }
+
         return CodeSigningStatus(
             isAdHocSigned: isAdHoc,
             signingAuthority: authority,
-            cdHashShort: cdHashShort
+            cdHashShort: cdHashShort,
+            designatedRequirement: designatedRequirement
         )
     }
 
