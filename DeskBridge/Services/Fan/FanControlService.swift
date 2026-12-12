@@ -43,8 +43,8 @@ final class FanControlService: @unchecked Sendable {
             self.isUIVisible = isUIVisible
 
             if previousPref.fanModes != preference.fanModes {
-                self.lastAppliedRPMs.removeAll()
                 self.sensorFailureCounts.removeAll()
+                self.lastAppliedModes.removeAll()
             }
 
             let needsActiveLoop = self.capability.isFanControlSupported && preference.hasAnyActiveManualMode(fanCount: self.initialFanCount)
@@ -169,7 +169,7 @@ final class FanControlService: @unchecked Sendable {
             var failureTicks = sensorFailureCounts[fan.index] ?? 0
             var sensorTemp: Double?
 
-            if case .sensorBased(let sensorID, _, _) = mode {
+            if case .sensorBased(let sensorID, _, _, _) = mode {
                 if let smoothed = smoothedSensorTemps[sensorID] ?? rawTempsByID[sensorID] {
                     sensorTemp = smoothed
                     failureTicks = 0
@@ -200,16 +200,25 @@ final class FanControlService: @unchecked Sendable {
 
                 if let targetRPM = decision.targetRPM {
                     anyManualActive = true
-                    let needsWrite = modeChanged || !fan.isHardwareManual || FanControlCurveMath.shouldCommitRPMWrite(
+                    let rampAnchor = lastAppliedRPMs[fan.index] ?? max(fan.minRPM, fan.currentRPM)
+                    let rampedRPM = FanControlCurveMath.stepTowardTargetRPM(
+                        currentRPM: rampAnchor,
                         targetRPM: targetRPM,
+                        minRPM: fan.minRPM,
+                        maxRPM: fan.maxRPM,
+                        isSafetyOverride: decision.isSafetyOverride
+                    )
+                    let reachedFinalTarget = abs(rampedRPM - targetRPM) < 1.0 && abs((lastAppliedRPMs[fan.index] ?? -1) - targetRPM) >= 1.0
+                    let needsWrite = modeChanged || !fan.isHardwareManual || reachedFinalTarget || FanControlCurveMath.shouldCommitRPMWrite(
+                        targetRPM: rampedRPM,
                         lastAppliedRPM: lastAppliedRPMs[fan.index],
                         minRPM: fan.minRPM,
                         maxRPM: fan.maxRPM
                     )
                     if needsWrite {
                         do {
-                            try helperClient.setFanRPM(fanIndex: fan.index, rpm: targetRPM)
-                            lastAppliedRPMs[fan.index] = targetRPM
+                            try helperClient.setFanRPM(fanIndex: fan.index, rpm: rampedRPM)
+                            lastAppliedRPMs[fan.index] = rampedRPM
                             lastAppliedModes[fan.index] = mode
                             hasControlledFansInSession = true
                         } catch {

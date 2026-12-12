@@ -394,8 +394,8 @@ struct FanControlSectionView: View {
             return fan.hardware.isHardwareManual ? "系统外接控管" : "macOS 自动控温"
         case .constant(let rpm):
             return "固定 \(Int(rpm.rounded())) RPM"
-        case .sensorBased(_, let start, let max):
-            return "\(Int(start.rounded()))–\(Int(max.rounded()))°C 线性"
+        case .sensorBased(_, let start, let max, let curve):
+            return "\(Int(start.rounded()))–\(Int(max.rounded()))°C · \(curve.shortTitle)"
         case .fullBlast:
             return "全速散热"
         }
@@ -407,7 +407,7 @@ struct FanControlSectionView: View {
             return "自定义…"
         case .constant(let rpm):
             return "恒定 \(Int(rpm.rounded()))"
-        case .sensorBased(let sensorID, _, _):
+        case .sensorBased(let sensorID, _, _, _):
             return "基于 \(state.sensorDisplayName(for: sensorID))"
         case .fullBlast:
             return "全速模式"
@@ -490,8 +490,8 @@ struct FanControlSectionView: View {
             return AnyView(
                 row.contextMenu {
                     ForEach(state.fanSnapshot.fans) { fan in
-                        Button("用此传感器控制 \(fan.hardware.name)（45–80°C）") {
-                            let mode = FanControlMode.sensorBased(sensorID: sensor.id, startTempC: 45, maxTempC: 80)
+                        Button("用此传感器控制 \(fan.hardware.name)（55–85°C 渐进）") {
+                            let mode = FanControlMode.sensorBased(sensorID: sensor.id, startTempC: 55, maxTempC: 85, curve: .progressive)
                             Task {
                                 if !state.fanSnapshot.helperStatus.isReady {
                                     await state.installFanHelper()
@@ -569,7 +569,7 @@ struct FanControlSectionView: View {
                     Spacer()
                 }
 
-                Text("安全看门狗：核心温度达到 98°C 或目标传感器连续失效时自动拉满散热；应用异常退出后 20 秒内由特权助手自动交还 macOS 系统温控。")
+                Text("安全看门狗与护扇限幅：核心温度达到 98°C 或目标传感器连续失效时自动拉满散热；常规调速每周期平滑升降（提速 ≤200 RPM、降速 ≤150 RPM），避免转速骤跳伤扇；应用异常退出后 20 秒内由特权助手交还 macOS 控温。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -601,6 +601,7 @@ private struct FanModeConfigSheet: View {
     @State private var selectedSensorID: String
     @State private var startTempC: Double
     @State private var maxTempC: Double
+    @State private var selectedCurve: FanCurveProfile
     @State private var applyToAllFans = false
 
     init(
@@ -625,26 +626,30 @@ private struct FanModeConfigSheet: View {
             _selectedTab = State(initialValue: .sensorBased)
             _constantRPM = State(initialValue: ((minRPM + maxRPM) / 2.0).rounded())
             _selectedSensorID = State(initialValue: defaultSensor)
-            _startTempC = State(initialValue: 45)
-            _maxTempC = State(initialValue: 80)
+            _startTempC = State(initialValue: 55)
+            _maxTempC = State(initialValue: 85)
+            _selectedCurve = State(initialValue: .progressive)
         case .constant(let rpm):
             _selectedTab = State(initialValue: .constant)
             _constantRPM = State(initialValue: min(max(rpm, minRPM), maxRPM))
             _selectedSensorID = State(initialValue: defaultSensor)
-            _startTempC = State(initialValue: 45)
-            _maxTempC = State(initialValue: 80)
+            _startTempC = State(initialValue: 55)
+            _maxTempC = State(initialValue: 85)
+            _selectedCurve = State(initialValue: .progressive)
         case .fullBlast:
             _selectedTab = State(initialValue: .constant)
             _constantRPM = State(initialValue: maxRPM)
             _selectedSensorID = State(initialValue: defaultSensor)
-            _startTempC = State(initialValue: 45)
-            _maxTempC = State(initialValue: 80)
-        case .sensorBased(let sensorID, let start, let maxT):
+            _startTempC = State(initialValue: 55)
+            _maxTempC = State(initialValue: 85)
+            _selectedCurve = State(initialValue: .progressive)
+        case .sensorBased(let sensorID, let start, let maxT, let curve):
             _selectedTab = State(initialValue: .sensorBased)
             _constantRPM = State(initialValue: ((minRPM + maxRPM) / 2.0).rounded())
             _selectedSensorID = State(initialValue: sensors.contains(where: { $0.id == sensorID }) ? sensorID : defaultSensor)
             _startTempC = State(initialValue: start)
             _maxTempC = State(initialValue: maxT)
+            _selectedCurve = State(initialValue: curve)
         }
     }
 
@@ -743,14 +748,31 @@ private struct FanModeConfigSheet: View {
                             .frame(width: 44, alignment: .trailing)
                     }
 
+                    HStack {
+                        Text("提速曲线")
+                            .frame(width: 84, alignment: .leading)
+                        Picker("提速曲线", selection: $selectedCurve) {
+                            ForEach(FanCurveProfile.allCases) { profile in
+                                Text(profile.title).tag(profile)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
+                    Text("≤ \(Int(startTempC.rounded()))°C 保持最低转速（\(Int(minRPM.rounded())) RPM），超过后逐渐平滑提速（单次限幅护扇）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     FanCurvePreviewCanvas(
                         startTempC: startTempC,
                         maxTempC: maxTempC,
                         minRPM: minRPM,
                         maxRPM: maxRPM,
+                        curveProfile: selectedCurve,
                         currentSensorTempC: sensors.first(where: { $0.id == selectedSensorID })?.temperatureC
                     )
-                    .frame(height: 112)
+                    .frame(height: 122)
                 }
             }
 
@@ -777,7 +799,7 @@ private struct FanModeConfigSheet: View {
                         mode = .constant(rpm: constantRPM.rounded())
                     case .sensorBased:
                         let norm = FanControlCurveMath.normalizeTempBounds(startTempC: startTempC, maxTempC: maxTempC)
-                        mode = .sensorBased(sensorID: selectedSensorID, startTempC: norm.start, maxTempC: norm.max)
+                        mode = .sensorBased(sensorID: selectedSensorID, startTempC: norm.start, maxTempC: norm.max, curve: selectedCurve)
                     }
                     onApply(mode, applyToAllFans)
                     dismiss()
@@ -786,7 +808,7 @@ private struct FanModeConfigSheet: View {
             }
         }
         .padding(24)
-        .frame(width: 480)
+        .frame(width: 496)
     }
 }
 
@@ -795,18 +817,28 @@ private struct FanCurvePreviewCanvas: View {
     let maxTempC: Double
     let minRPM: Double
     let maxRPM: Double
+    let curveProfile: FanCurveProfile
     let currentSensorTempC: Double?
 
     var body: some View {
         let norm = FanControlCurveMath.normalizeTempBounds(startTempC: startTempC, maxTempC: maxTempC)
         let xMin = 20.0
         let xMax = 110.0
+        let currentDecision: FanTargetDecision? = currentSensorTempC.map { cur in
+            FanControlCurveMath.computeTargetRPM(
+                mode: .sensorBased(sensorID: "", startTempC: norm.start, maxTempC: norm.max, curve: curveProfile),
+                minRPM: minRPM,
+                maxRPM: maxRPM,
+                sensorTempC: cur,
+                maxCoreTempC: cur
+            )
+        }
 
         GeometryReader { _ in
             Canvas { context, size in
                 let padL: CGFloat = 34
                 let padR: CGFloat = 12
-                let padT: CGFloat = 10
+                let padT: CGFloat = 18
                 let padB: CGFloat = 20
                 let plotW = max(1, size.width - padL - padR)
                 let plotH = max(1, size.height - padT - padB)
@@ -828,19 +860,27 @@ private struct FanCurvePreviewCanvas: View {
                 var curve = Path()
                 curve.move(to: CGPoint(x: xPos(xMin), y: yPos(minRPM)))
                 curve.addLine(to: CGPoint(x: xPos(norm.start), y: yPos(minRPM)))
-                curve.addLine(to: CGPoint(x: xPos(norm.max), y: yPos(maxRPM)))
+
+                let steps = 28
+                for step in 1...steps {
+                    let frac = Double(step) / Double(steps)
+                    let temp = norm.start + frac * (norm.max - norm.start)
+                    let ratio = (curveProfile == .progressive) ? (frac * frac) : frac
+                    let rpm = minRPM + ratio * (maxRPM - minRPM)
+                    curve.addLine(to: CGPoint(x: xPos(temp), y: yPos(rpm)))
+                }
+
                 curve.addLine(to: CGPoint(x: xPos(xMax), y: yPos(maxRPM)))
+
+                var fillPath = curve
+                fillPath.addLine(to: CGPoint(x: xPos(xMax), y: yPos(minRPM)))
+                fillPath.addLine(to: CGPoint(x: xPos(xMin), y: yPos(minRPM)))
+                fillPath.closeSubpath()
+                context.fill(fillPath, with: .color(.accentColor.opacity(0.10)))
+
                 context.stroke(curve, with: .color(.accentColor), style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
 
-                if let cur = currentSensorTempC {
-                    let decision = FanControlCurveMath.computeTargetRPM(
-                        mode: .sensorBased(sensorID: "", startTempC: norm.start, maxTempC: norm.max),
-                        minRPM: minRPM,
-                        maxRPM: maxRPM,
-                        sensorTempC: cur,
-                        maxCoreTempC: cur
-                    )
-                    let curRPM = decision.targetRPM ?? minRPM
+                if let cur = currentSensorTempC, let curRPM = currentDecision?.targetRPM {
                     let cx = xPos(cur)
                     let cy = yPos(curRPM)
 
@@ -857,20 +897,35 @@ private struct FanCurvePreviewCanvas: View {
                 Text("最低 \(Int(minRPM.rounded()))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 2)
+                    .padding(.leading, 4)
                     .padding(.bottom, 2)
             }
             .overlay(alignment: .topLeading) {
                 Text("最高 \(Int(maxRPM.rounded()))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 2)
+                    .padding(.leading, 4)
+                    .padding(.top, 2)
+            }
+            .overlay(alignment: .topTrailing) {
+                if let cur = currentSensorTempC, let targetRPM = currentDecision?.targetRPM {
+                    let isAtMin = abs(targetRPM - minRPM) < 1.0
+                    Text(
+                        isAtMin
+                            ? String(format: "当前 %.0f°C → %d RPM（最低转速）", cur.rounded(), Int(targetRPM.rounded()))
+                            : String(format: "当前 %.0f°C → 目标 %d RPM", cur.rounded(), Int(targetRPM.rounded()))
+                    )
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(isAtMin ? .teal : .orange)
+                    .padding(.trailing, 6)
+                    .padding(.top, 2)
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 Text("\(Int(norm.start.rounded()))°C → \(Int(norm.max.rounded()))°C")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .padding(.trailing, 4)
+                    .padding(.trailing, 6)
                     .padding(.bottom, 2)
             }
         }
