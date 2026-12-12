@@ -1621,8 +1621,8 @@ extension CoreTests {
         )
         XCTAssertEqual(clampedHigh.targetRPM, maxRPM)
 
-        // 传感器线性温控插值
-        let linearCurve = FanControlMode.sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 40, maxTempC: 80, curve: .linear)
+        // 传感器线性温控插值（关闭低温停转时低于起转温度维持最低转速）
+        let linearCurve = FanControlMode.sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 40, maxTempC: 80, curve: .linear, stopBelowStart: false)
         XCTAssertEqual(
             FanControlCurveMath.computeTargetRPM(mode: linearCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 35, maxCoreTempC: 35).targetRPM,
             minRPM
@@ -1636,21 +1636,21 @@ extension CoreTests {
             maxRPM
         )
 
-        // 渐进护扇曲线：起转温度及以下严格最低速，微超起转温度仅微升而非骤升至 2000+ RPM
-        let progCurve = FanControlMode.sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 45, maxTempC: 80, curve: .progressive)
+        // 渐进护扇曲线：达到起转温度严格从最低速起步，微超起转温度仅微升而非骤升至 2000+ RPM
+        let progCurve = FanControlMode.sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 45, maxTempC: 80, curve: .progressive, stopBelowStart: true)
         XCTAssertEqual(
-            FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 45, maxCoreTempC: 45).targetRPM,
+            FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 45, maxCoreTempC: 45, wasEngaged: false).targetRPM,
             minRPM
         )
-        let mildWarm = FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 49, maxCoreTempC: 49).targetRPM ?? 0
+        let mildWarm = FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 49, maxCoreTempC: 49, wasEngaged: true).targetRPM ?? 0
         XCTAssertLessThan(mildWarm, 1500)
         // 中点 t = 0.5 -> t^2 = 0.25 -> 1350 + 0.25 * 4000 = 2350
         XCTAssertEqual(
-            FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 62.5, maxCoreTempC: 62.5).targetRPM,
+            FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 62.5, maxCoreTempC: 62.5, wasEngaged: true).targetRPM,
             2350
         )
         XCTAssertEqual(
-            FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 80, maxCoreTempC: 80).targetRPM,
+            FanControlCurveMath.computeTargetRPM(mode: progCurve, minRPM: minRPM, maxRPM: maxRPM, sensorTempC: 80, maxCoreTempC: 80, wasEngaged: true).targetRPM,
             maxRPM
         )
 
@@ -1705,7 +1705,7 @@ extension CoreTests {
         let emergency = FanControlCurveMath.stepTowardTargetRPM(currentRPM: 1350, targetRPM: maxRPM, minRPM: minRPM, maxRPM: maxRPM, isSafetyOverride: true)
         XCTAssertEqual(emergency, maxRPM)
 
-        // 不含 curve 字段的旧版 sensorBased JSON 兼容解码为 .progressive
+        // 不含 curve 与 stopBelowStart 字段的旧版 sensorBased JSON 兼容解码为 .progressive + stopBelowStart=true
         let legacyJSON = """
         {
           "kind": "sensorBased",
@@ -1715,7 +1715,74 @@ extension CoreTests {
         }
         """
         let decoded = try JSONDecoder().decode(FanControlMode.self, from: Data(legacyJSON.utf8))
-        XCTAssertEqual(decoded, .sensorBased(sensorID: "cpu_avg", startTempC: 45, maxTempC: 80, curve: .progressive))
+        XCTAssertEqual(decoded, .sensorBased(sensorID: "cpu_avg", startTempC: 45, maxTempC: 80, curve: .progressive, stopBelowStart: true))
+    }
+
+    func testFanControlZeroRPMStandbyAndHysteresis() {
+        let minRPM = 1350.0
+        let maxRPM = 5350.0
+        let mode = FanControlMode.sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 45, maxTempC: 80, curve: .progressive, stopBelowStart: true)
+
+        // 低于起转温度（如 35°C < 45°C）且未开启：保持停转待机（nil targetRPM）
+        let belowIdle = FanControlCurveMath.computeTargetRPM(
+            mode: mode,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: 35,
+            maxCoreTempC: 35,
+            wasEngaged: false
+        )
+        XCTAssertNil(belowIdle.targetRPM)
+        XCTAssertTrue(belowIdle.isStandbyBelowStart)
+
+        // 达到起转温度 45°C：从最低转速起步
+        let engagedAtStart = FanControlCurveMath.computeTargetRPM(
+            mode: mode,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: 45,
+            maxCoreTempC: 45,
+            wasEngaged: false
+        )
+        XCTAssertEqual(engagedAtStart.targetRPM, minRPM)
+        XCTAssertFalse(engagedAtStart.isStandbyBelowStart)
+
+        // 已开启后小幅回落至 43.5°C（处于 3°C 迟滞带 42..45°C 内）：维持最低转速，避免边界频繁启停
+        let inHysteresis = FanControlCurveMath.computeTargetRPM(
+            mode: mode,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: 43.5,
+            maxCoreTempC: 43.5,
+            wasEngaged: true
+        )
+        XCTAssertEqual(inHysteresis.targetRPM, minRPM)
+        XCTAssertFalse(inHysteresis.isStandbyBelowStart)
+
+        // 降温至 42°C（<= start - 3°C）：退出接管并停转
+        let cooledDown = FanControlCurveMath.computeTargetRPM(
+            mode: mode,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: 42,
+            maxCoreTempC: 42,
+            wasEngaged: true
+        )
+        XCTAssertNil(cooledDown.targetRPM)
+        XCTAssertTrue(cooledDown.isStandbyBelowStart)
+
+        // 紧急过热保护优先于低温停转
+        let overheat = FanControlCurveMath.computeTargetRPM(
+            mode: mode,
+            minRPM: minRPM,
+            maxRPM: maxRPM,
+            sensorTempC: 35,
+            maxCoreTempC: 98,
+            wasEngaged: false
+        )
+        XCTAssertEqual(overheat.targetRPM, maxRPM)
+        XCTAssertTrue(overheat.isSafetyOverride)
+        XCTAssertFalse(overheat.isStandbyBelowStart)
     }
 
     func testFanControlEMASmoothingDeadbandAndSMCEncoding() {

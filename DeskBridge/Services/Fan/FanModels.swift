@@ -34,6 +34,7 @@ struct FanLiveStatus: Equatable, Identifiable, Sendable {
     let hardware: FanHardwareReading
     let mode: FanControlMode
     let computedTargetRPM: Double?
+    let isStandbyBelowStart: Bool
     let safetyOverrideReason: String?
 
     var id: Int { hardware.index }

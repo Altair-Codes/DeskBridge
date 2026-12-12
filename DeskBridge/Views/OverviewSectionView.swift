@@ -212,7 +212,10 @@ struct OverviewSectionView: View {
                     if snapshot.fans.isEmpty {
                         return "未检测到机械风扇"
                     }
-                    return snapshot.fans.map { "\($0.hardware.name) \(Int($0.hardware.currentRPM.rounded())) RPM" }.joined(separator: " · ")
+                    return snapshot.fans.map {
+                        let rpm = Int($0.hardware.currentRPM.rounded())
+                        return rpm < 50 ? "\($0.hardware.name) 停转 (0 RPM)" : "\($0.hardware.name) \(rpm) RPM"
+                    }.joined(separator: " · ")
                 }()
 
                 Text("\(cpuLine) · \(fanLine)")

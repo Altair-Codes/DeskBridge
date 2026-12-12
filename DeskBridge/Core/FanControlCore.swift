@@ -107,7 +107,7 @@ public enum FanCurveProfile: String, Codable, CaseIterable, Identifiable, Sendab
 public enum FanControlMode: Codable, Equatable, Hashable, Sendable {
     case auto
     case constant(rpm: Double)
-    case sensorBased(sensorID: String, startTempC: Double, maxTempC: Double, curve: FanCurveProfile = .progressive)
+    case sensorBased(sensorID: String, startTempC: Double, maxTempC: Double, curve: FanCurveProfile = .progressive, stopBelowStart: Bool = true)
     case fullBlast
 
     private enum CodingKeys: String, CodingKey {
@@ -117,6 +117,7 @@ public enum FanControlMode: Codable, Equatable, Hashable, Sendable {
         case startTempC
         case maxTempC
         case curve
+        case stopBelowStart
     }
 
     private enum Kind: String, Codable {
@@ -140,8 +141,9 @@ public enum FanControlMode: Codable, Equatable, Hashable, Sendable {
             let rawStart = try container.decodeIfPresent(Double.self, forKey: .startTempC) ?? 55
             let rawMax = try container.decodeIfPresent(Double.self, forKey: .maxTempC) ?? 85
             let curve = try container.decodeIfPresent(FanCurveProfile.self, forKey: .curve) ?? .progressive
+            let stopBelowStart = try container.decodeIfPresent(Bool.self, forKey: .stopBelowStart) ?? true
             let normalized = FanControlCurveMath.normalizeTempBounds(startTempC: rawStart, maxTempC: rawMax)
-            self = .sensorBased(sensorID: sensorID, startTempC: normalized.start, maxTempC: normalized.max, curve: curve)
+            self = .sensorBased(sensorID: sensorID, startTempC: normalized.start, maxTempC: normalized.max, curve: curve, stopBelowStart: stopBelowStart)
         case .fullBlast:
             self = .fullBlast
         }
@@ -155,13 +157,14 @@ public enum FanControlMode: Codable, Equatable, Hashable, Sendable {
         case .constant(let rpm):
             try container.encode(Kind.constant, forKey: .kind)
             try container.encode(rpm, forKey: .rpm)
-        case .sensorBased(let sensorID, let startTempC, let maxTempC, let curve):
+        case .sensorBased(let sensorID, let startTempC, let maxTempC, let curve, let stopBelowStart):
             let normalized = FanControlCurveMath.normalizeTempBounds(startTempC: startTempC, maxTempC: maxTempC)
             try container.encode(Kind.sensorBased, forKey: .kind)
             try container.encode(sensorID, forKey: .sensorID)
             try container.encode(normalized.start, forKey: .startTempC)
             try container.encode(normalized.max, forKey: .maxTempC)
             try container.encode(curve, forKey: .curve)
+            try container.encode(stopBelowStart, forKey: .stopBelowStart)
         case .fullBlast:
             try container.encode(Kind.fullBlast, forKey: .kind)
         }
@@ -182,8 +185,9 @@ public enum FanControlMode: Codable, Equatable, Hashable, Sendable {
             return "自动"
         case .constant(let rpm):
             return "恒定 \(Int(rpm.rounded())) RPM"
-        case .sensorBased(_, let start, let max, let curve):
-            return "温控 \(Int(start.rounded()))–\(Int(max.rounded()))°C · \(curve.shortTitle)"
+        case .sensorBased(_, let start, let max, let curve, let stopBelowStart):
+            let suffix = stopBelowStart ? " · 低温停转" : ""
+            return "温控 \(Int(start.rounded()))–\(Int(max.rounded()))°C · \(curve.shortTitle)\(suffix)"
         case .fullBlast:
             return "全速"
         }
@@ -255,11 +259,11 @@ public enum BuiltInFanPreset: String, CaseIterable, Identifiable, Sendable {
         case .auto:
             return .auto
         case .quiet:
-            return .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 60, maxTempC: 92, curve: .progressive)
+            return .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 60, maxTempC: 92, curve: .progressive, stopBelowStart: true)
         case .balanced:
-            return .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 55, maxTempC: 85, curve: .progressive)
+            return .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 55, maxTempC: 85, curve: .progressive, stopBelowStart: true)
         case .cool:
-            return .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 48, maxTempC: 78, curve: .progressive)
+            return .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 48, maxTempC: 78, curve: .progressive, stopBelowStart: true)
         case .fullBlast:
             return .fullBlast
         }
@@ -270,8 +274,8 @@ public enum BuiltInFanPreset: String, CaseIterable, Identifiable, Sendable {
         var result: [String: FanControlMode] = [:]
         let mode: FanControlMode
         switch modeTemplate {
-        case .sensorBased(_, let start, let max, let curve):
-            mode = .sensorBased(sensorID: defaultSensorID, startTempC: start, maxTempC: max, curve: curve)
+        case .sensorBased(_, let start, let max, let curve, let stopBelowStart):
+            mode = .sensorBased(sensorID: defaultSensorID, startTempC: start, maxTempC: max, curve: curve, stopBelowStart: stopBelowStart)
         default:
             mode = modeTemplate
         }
@@ -344,11 +348,18 @@ public struct FanControlPreference: Codable, Equatable, Sendable {
 public struct FanTargetDecision: Equatable, Sendable {
     public let targetRPM: Double?
     public let isSafetyOverride: Bool
+    public let isStandbyBelowStart: Bool
     public let safetyReason: String?
 
-    public init(targetRPM: Double?, isSafetyOverride: Bool = false, safetyReason: String? = nil) {
+    public init(
+        targetRPM: Double?,
+        isSafetyOverride: Bool = false,
+        isStandbyBelowStart: Bool = false,
+        safetyReason: String? = nil
+    ) {
         self.targetRPM = targetRPM
         self.isSafetyOverride = isSafetyOverride
+        self.isStandbyBelowStart = isStandbyBelowStart
         self.safetyReason = safetyReason
     }
 }
@@ -361,6 +372,7 @@ public enum FanControlCurveMath {
     public static let defaultWriteDeadbandRPM: Double = 50.0
     public static let defaultMaxRampUpRPMPerTick: Double = 200.0
     public static let defaultMaxRampDownRPMPerTick: Double = 150.0
+    public static let stopHysteresisC: Double = 3.0
     public static let minStartTempC: Double = 25.0
     public static let maxStartTempC: Double = 95.0
     public static let minMaxTempC: Double = 35.0
@@ -381,7 +393,8 @@ public enum FanControlCurveMath {
         maxRPM: Double,
         sensorTempC: Double?,
         maxCoreTempC: Double?,
-        sensorFailureTicks: Int = 0
+        sensorFailureTicks: Int = 0,
+        wasEngaged: Bool = false
     ) -> FanTargetDecision {
         let safeMin = max(0, minRPM.isFinite ? minRPM : 1000)
         let safeMax = max(safeMin, maxRPM.isFinite ? maxRPM : safeMin)
@@ -410,7 +423,7 @@ public enum FanControlCurveMath {
         case .fullBlast:
             return FanTargetDecision(targetRPM: safeMax.rounded())
 
-        case .sensorBased(_, let startTempC, let maxTempC, let curve):
+        case .sensorBased(_, let startTempC, let maxTempC, let curve, let stopBelowStart):
             guard let temp = sensorTempC, temp.isFinite else {
                 if sensorFailureTicks >= maxSensorFailureTicks {
                     return FanTargetDecision(
@@ -419,10 +432,22 @@ public enum FanControlCurveMath {
                         safetyReason: "目标传感器连续失效，已切换至全速保护"
                     )
                 }
+                if stopBelowStart && !wasEngaged {
+                    return FanTargetDecision(targetRPM: nil, isStandbyBelowStart: true)
+                }
                 return FanTargetDecision(targetRPM: safeMin.rounded())
             }
 
             let bounds = normalizeTempBounds(startTempC: startTempC, maxTempC: maxTempC)
+            if stopBelowStart {
+                if !wasEngaged && temp < bounds.start {
+                    return FanTargetDecision(targetRPM: nil, isStandbyBelowStart: true)
+                }
+                if wasEngaged && temp <= bounds.start - stopHysteresisC {
+                    return FanTargetDecision(targetRPM: nil, isStandbyBelowStart: true)
+                }
+            }
+
             if temp <= bounds.start {
                 return FanTargetDecision(targetRPM: safeMin.rounded())
             }

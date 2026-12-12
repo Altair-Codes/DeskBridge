@@ -20,6 +20,8 @@ final class FanControlService: @unchecked Sendable {
     private var sensorFailureCounts: [Int: Int] = [:]
     private var lastAppliedRPMs: [Int: Double] = [:]
     private var lastAppliedModes: [Int: FanControlMode] = [:]
+    private var fanEngagedStates: [Int: Bool] = [:]
+    private var lastAppliedEngaged: [Int: Bool] = [:]
 
     private let onSnapshot: @Sendable (FanThermalSnapshot) -> Void
 
@@ -45,6 +47,7 @@ final class FanControlService: @unchecked Sendable {
             if previousPref.fanModes != preference.fanModes {
                 self.sensorFailureCounts.removeAll()
                 self.lastAppliedModes.removeAll()
+                self.fanEngagedStates.removeAll()
             }
 
             let needsActiveLoop = self.capability.isFanControlSupported && preference.hasAnyActiveManualMode(fanCount: self.initialFanCount)
@@ -75,6 +78,7 @@ final class FanControlService: @unchecked Sendable {
             guard let self else { return }
             self.lastAppliedRPMs.removeAll()
             self.lastAppliedModes.removeAll()
+            self.lastAppliedEngaged.removeAll()
             self.tick(allowWrites: true)
         }
     }
@@ -169,7 +173,7 @@ final class FanControlService: @unchecked Sendable {
             var failureTicks = sensorFailureCounts[fan.index] ?? 0
             var sensorTemp: Double?
 
-            if case .sensorBased(let sensorID, _, _, _) = mode {
+            if case .sensorBased(let sensorID, _, _, _, _) = mode {
                 if let smoothed = smoothedSensorTemps[sensorID] ?? rawTempsByID[sensorID] {
                     sensorTemp = smoothed
                     failureTicks = 0
@@ -181,14 +185,17 @@ final class FanControlService: @unchecked Sendable {
                 sensorFailureCounts[fan.index] = 0
             }
 
+            let wasEngaged = fanEngagedStates[fan.index] ?? false
             let decision = FanControlCurveMath.computeTargetRPM(
                 mode: mode,
                 minRPM: fan.minRPM,
                 maxRPM: fan.maxRPM,
                 sensorTempC: sensorTemp,
                 maxCoreTempC: maxCoreTempC,
-                sensorFailureTicks: failureTicks
+                sensorFailureTicks: failureTicks,
+                wasEngaged: wasEngaged
             )
+            fanEngagedStates[fan.index] = (decision.targetRPM != nil)
 
             if let reason = decision.safetyReason {
                 warningMessage = reason
@@ -220,18 +227,35 @@ final class FanControlService: @unchecked Sendable {
                             try helperClient.setFanRPM(fanIndex: fan.index, rpm: rampedRPM)
                             lastAppliedRPMs[fan.index] = rampedRPM
                             lastAppliedModes[fan.index] = mode
+                            lastAppliedEngaged[fan.index] = true
                             hasControlledFansInSession = true
                         } catch {
                             warningMessage = error.localizedDescription
                         }
                     }
-                } else if modeChanged || (hasControlledFansInSession && fan.isHardwareManual) {
-                    do {
-                        try helperClient.setFanAuto(fanIndex: fan.index)
-                        lastAppliedRPMs.removeValue(forKey: fan.index)
-                        lastAppliedModes[fan.index] = .auto
-                    } catch {
-                        warningMessage = error.localizedDescription
+                } else {
+                    let wasAppliedEngaged = lastAppliedEngaged[fan.index] ?? false
+                    if decision.isStandbyBelowStart {
+                        // 未达起转温度：释放给系统原生静默（0 RPM）
+                        if wasAppliedEngaged || fan.isHardwareManual || modeChanged {
+                            do {
+                                try helperClient.setFanAuto(fanIndex: fan.index)
+                                lastAppliedRPMs.removeValue(forKey: fan.index)
+                                lastAppliedModes[fan.index] = mode
+                                lastAppliedEngaged[fan.index] = false
+                            } catch {
+                                warningMessage = error.localizedDescription
+                            }
+                        }
+                    } else if wasAppliedEngaged || (modeChanged && hasControlledFansInSession) || (hasControlledFansInSession && fan.isHardwareManual) {
+                        do {
+                            try helperClient.setFanAuto(fanIndex: fan.index)
+                            lastAppliedRPMs.removeValue(forKey: fan.index)
+                            lastAppliedModes[fan.index] = .auto
+                            lastAppliedEngaged[fan.index] = false
+                        } catch {
+                            warningMessage = error.localizedDescription
+                        }
                     }
                 }
             }
@@ -241,6 +265,7 @@ final class FanControlService: @unchecked Sendable {
                     hardware: fan,
                     mode: mode,
                     computedTargetRPM: decision.targetRPM,
+                    isStandbyBelowStart: decision.isStandbyBelowStart,
                     safetyOverrideReason: decision.safetyReason
                 )
             )

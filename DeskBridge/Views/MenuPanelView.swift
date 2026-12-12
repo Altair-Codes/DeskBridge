@@ -307,6 +307,9 @@ struct MenuPanelView: View {
             if snapshot.fans.isEmpty {
                 return "无风扇"
             }
+            if snapshot.fans.allSatisfy({ $0.hardware.currentRPM < 50 }) {
+                return "0 RPM 停转"
+            }
             return snapshot.fans.map { "\(Int($0.hardware.currentRPM.rounded())) RPM" }.joined(separator: " / ")
         }()
 
