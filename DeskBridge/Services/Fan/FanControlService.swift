@@ -15,6 +15,7 @@ final class FanControlService: @unchecked Sendable {
     private var preference = FanControlPreference()
     private var isUIVisible = false
     private var hasControlledFansInSession = false
+    private var cachedHelperStatus: (value: FanHelperStatus, expiresAt: TimeInterval)?
 
     private var smoothedSensorTemps: [String: Double] = [:]
     private var sensorFailureCounts: [Int: Int] = [:]
@@ -45,6 +46,7 @@ final class FanControlService: @unchecked Sendable {
             self.isUIVisible = isUIVisible
 
             if previousPref.fanModes != preference.fanModes {
+                self.smoothedSensorTemps.removeAll()
                 self.sensorFailureCounts.removeAll()
                 self.lastAppliedModes.removeAll()
                 self.fanEngagedStates.removeAll()
@@ -56,20 +58,23 @@ final class FanControlService: @unchecked Sendable {
             if shouldPoll {
                 self.startTimerIfNeeded()
                 if forceEvaluate || isUIVisible {
-                    self.tick(allowWrites: true)
+                    self.tick(allowWrites: true, refreshSnapshot: true)
                 }
             } else {
                 self.stopTimer()
                 if forceEvaluate {
-                    self.tick(allowWrites: true)
+                    self.tick(allowWrites: true, refreshSnapshot: true)
                 }
+                self.smoothedSensorTemps.removeAll()
+                self.sensorReader.resetIOHID()
+                self.smc.close()
             }
         }
     }
 
     func refreshNow() {
         queue.async { [weak self] in
-            self?.tick(allowWrites: true)
+            self?.tick(allowWrites: true, refreshSnapshot: true)
         }
     }
 
@@ -79,7 +84,9 @@ final class FanControlService: @unchecked Sendable {
             self.lastAppliedRPMs.removeAll()
             self.lastAppliedModes.removeAll()
             self.lastAppliedEngaged.removeAll()
-            self.tick(allowWrites: true)
+            self.smoothedSensorTemps.removeAll()
+            self.sensorReader.resetIOHID()
+            self.tick(allowWrites: true, refreshSnapshot: true)
         }
     }
 
@@ -94,7 +101,7 @@ final class FanControlService: @unchecked Sendable {
                 }
                 self.lastAppliedRPMs.removeAll()
                 self.lastAppliedModes.removeAll()
-                self.tick(allowWrites: true)
+                self.tick(allowWrites: true, refreshSnapshot: true)
                 continuation.resume()
             }
         }
@@ -112,7 +119,7 @@ final class FanControlService: @unchecked Sendable {
                 self.hasControlledFansInSession = false
                 self.lastAppliedRPMs.removeAll()
                 self.lastAppliedModes.removeAll()
-                self.tick(allowWrites: false)
+                self.tick(allowWrites: false, refreshSnapshot: true)
                 continuation.resume()
             }
         }
@@ -125,6 +132,7 @@ final class FanControlService: @unchecked Sendable {
                 try? helperClient.restoreAllAuto()
                 hasControlledFansInSession = false
             }
+            sensorReader.resetIOHID()
             smc.close()
         }
     }
@@ -145,10 +153,35 @@ final class FanControlService: @unchecked Sendable {
         timer = nil
     }
 
-    private func tick(allowWrites: Bool) {
-        let sensors = sensorReader.readAll(smc: smc)
+    private func helperStatus(forceRefresh: Bool) -> FanHelperStatus {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !forceRefresh, let cachedHelperStatus, now < cachedHelperStatus.expiresAt {
+            return cachedHelperStatus.value
+        }
+        let status = helperClient.inspectStatus(capability: capability)
+        cachedHelperStatus = status.isReady ? (status, now + 60) : nil
+        return status
+    }
+
+    private func tick(allowWrites: Bool, refreshSnapshot: Bool = false) {
+        let publishSnapshot = isUIVisible || refreshSnapshot
+        let controlsFans = capability.isFanControlSupported && preference.hasAnyActiveManualMode(fanCount: initialFanCount)
+        guard publishSnapshot || controlsFans else { return }
+
+        let sensors: [TemperatureSensorReading]
+        if isUIVisible {
+            sensors = sensorReader.readAll(smc: smc)
+        } else if controlsFans {
+            let sensorIDs = preference.fanModes.values.compactMap { mode -> String? in
+                if case .sensorBased(let id, _, _, _, _) = mode { return id }
+                return nil
+            }
+            sensors = sensorReader.readForControl(smc: smc, sensorIDs: Set(sensorIDs))
+        } else {
+            sensors = []
+        }
         let fans = capability.isFanControlSupported ? smc.readFans() : []
-        let helperStatus = helperClient.inspectStatus(capability: capability)
+        let helperStatus = self.helperStatus(forceRefresh: publishSnapshot)
 
         var rawTempsByID: [String: Double] = [:]
         var maxCoreTempC: Double?
@@ -161,9 +194,6 @@ final class FanControlService: @unchecked Sendable {
             }
         }
 
-        let cpuAvg = sensors.first(where: { $0.id == ThermalSensorID.cpuAverage })?.temperatureC
-        let gpuAvg = sensors.first(where: { $0.id == ThermalSensorID.gpuAverage })?.temperatureC
-
         var warningMessage: String?
         var liveFans: [FanLiveStatus] = []
         var anyManualActive = false
@@ -174,11 +204,12 @@ final class FanControlService: @unchecked Sendable {
             var sensorTemp: Double?
 
             if case .sensorBased(let sensorID, _, _, _, _) = mode {
-                if let smoothed = smoothedSensorTemps[sensorID] ?? rawTempsByID[sensorID] {
-                    sensorTemp = smoothed
+                if let raw = rawTempsByID[sensorID] {
+                    sensorTemp = smoothedSensorTemps[sensorID] ?? raw
                     failureTicks = 0
                 } else {
-                    failureTicks += 1
+                    smoothedSensorTemps.removeValue(forKey: sensorID)
+                    failureTicks = min(failureTicks + 1, FanControlCurveMath.maxSensorFailureTicks)
                 }
                 sensorFailureCounts[fan.index] = failureTicks
             } else {
@@ -230,6 +261,7 @@ final class FanControlService: @unchecked Sendable {
                             lastAppliedEngaged[fan.index] = true
                             hasControlledFansInSession = true
                         } catch {
+                            cachedHelperStatus = nil
                             warningMessage = error.localizedDescription
                         }
                     }
@@ -244,6 +276,7 @@ final class FanControlService: @unchecked Sendable {
                                 lastAppliedModes[fan.index] = mode
                                 lastAppliedEngaged[fan.index] = false
                             } catch {
+                                cachedHelperStatus = nil
                                 warningMessage = error.localizedDescription
                             }
                         }
@@ -254,27 +287,36 @@ final class FanControlService: @unchecked Sendable {
                             lastAppliedModes[fan.index] = .auto
                             lastAppliedEngaged[fan.index] = false
                         } catch {
+                            cachedHelperStatus = nil
                             warningMessage = error.localizedDescription
                         }
                     }
                 }
             }
 
-            liveFans.append(
-                FanLiveStatus(
-                    hardware: fan,
-                    mode: mode,
-                    computedTargetRPM: decision.targetRPM,
-                    isStandbyBelowStart: decision.isStandbyBelowStart,
-                    safetyOverrideReason: decision.safetyReason
+            if publishSnapshot {
+                liveFans.append(
+                    FanLiveStatus(
+                        hardware: fan,
+                        mode: mode,
+                        computedTargetRPM: decision.targetRPM,
+                        isStandbyBelowStart: decision.isStandbyBelowStart,
+                        safetyOverrideReason: decision.safetyReason
+                    )
                 )
-            )
+            }
         }
 
         if capability.isFanControlSupported && allowWrites && helperStatus.isReady && anyManualActive {
-            helperClient.sendHeartbeat()
+            do {
+                try helperClient.sendHeartbeat()
+            } catch {
+                cachedHelperStatus = nil
+                if warningMessage == nil { warningMessage = error.localizedDescription }
+            }
         }
 
+        guard publishSnapshot else { return }
         let snapshot = FanThermalSnapshot(
             modelIdentifier: modelIdentifier,
             productName: productName,
@@ -282,8 +324,8 @@ final class FanControlService: @unchecked Sendable {
             helperStatus: helperStatus,
             fans: liveFans,
             sensors: sensors,
-            cpuAverageC: cpuAvg,
-            gpuAverageC: gpuAvg,
+            cpuAverageC: sensors.first(where: { $0.id == ThermalSensorID.cpuAverage })?.temperatureC,
+            gpuAverageC: sensors.first(where: { $0.id == ThermalSensorID.gpuAverage })?.temperatureC,
             lastUpdatedAt: Date(),
             warningMessage: warningMessage
         )

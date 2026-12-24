@@ -124,9 +124,12 @@ final class FanHelperClient {
         }
     }
 
-    func sendHeartbeat() {
+    func sendHeartbeat() throws {
         let pid = getpid()
-        _ = try? sendCommand("HEARTBEAT \(pid)")
+        let reply = try sendCommand("HEARTBEAT \(pid)")
+        guard reply.hasPrefix("OK") else {
+            throw HelperError.commandRejected(reply)
+        }
     }
 
     private func sendCommand(_ command: String) throws -> String {
@@ -136,6 +139,8 @@ final class FanHelperClient {
         }
         defer { Darwin.close(fd) }
 
+        var noSignal: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
         var timeout = timeval(tv_sec: 5, tv_usec: 0)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))

@@ -1830,27 +1830,39 @@ extension CoreTests {
         let store = ConfigurationStore(url: url)
         let loadedLegacy = try store.load()
         XCTAssertEqual(loadedLegacy.fanControl, FanControlPreference())
+        XCTAssertTrue(loadedLegacy.fanControl.stopFansBelowStartTemp)
+
+        // 预设遵循全局低温停转/运转开关
+        let defaultBalanced = BuiltInFanPreset.balanced.makeFanModes(fanCount: 2)
+        XCTAssertEqual(defaultBalanced["0"], .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 55, maxTempC: 85, curve: .progressive, stopBelowStart: true))
+        XCTAssertEqual(defaultBalanced["1"], .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 55, maxTempC: 85, curve: .progressive, stopBelowStart: true))
+
+        let spinBalanced = BuiltInFanPreset.balanced.makeFanModes(fanCount: 2, stopBelowStart: false)
+        XCTAssertEqual(spinBalanced["0"], .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 55, maxTempC: 85, curve: .progressive, stopBelowStart: false))
+        XCTAssertEqual(spinBalanced["1"], .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 55, maxTempC: 85, curve: .progressive, stopBelowStart: false))
 
         // 完整往返序列化
         var config = Configuration()
         config.fanControl = FanControlPreference(
             activePresetID: "custom-1",
             fanModes: [
-                "0": .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 42, maxTempC: 78),
+                "0": .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 42, maxTempC: 78, stopBelowStart: false),
                 "1": .constant(rpm: 2800)
             ],
             customPresets: [
                 CustomFanPreset(
                     id: "custom-1",
                     name: "编译强冷",
-                    fanModes: ["0": .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 42, maxTempC: 78)]
+                    fanModes: ["0": .sensorBased(sensorID: ThermalSensorID.cpuAverage, startTempC: 42, maxTempC: 78, stopBelowStart: false)]
                 )
             ],
             restoreAutoOnQuit: false,
-            showInMenuBarPopover: false
+            showInMenuBarPopover: false,
+            stopFansBelowStartTemp: false
         )
         try store.save(config)
         let reloaded = try store.load()
         XCTAssertEqual(reloaded, config)
+        XCTAssertFalse(reloaded.fanControl.stopFansBelowStartTemp)
     }
 }

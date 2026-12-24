@@ -2,13 +2,14 @@ import AppKit
 import SwiftUI
 
 @main
-struct DeskBridgeApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        Settings {
-            EmptyView()
+enum DeskBridgeApp {
+    @MainActor
+    static func main() {
+        let (application, delegate) = autoreleasepool {
+            (NSApplication.shared, AppDelegate())
         }
+        application.delegate = delegate
+        withExtendedLifetime(delegate) { application.run() }
     }
 }
 
@@ -69,6 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     private func applyIconVisibility(showMenuBar: Bool, showDock: Bool, preserveOpenWindow: Bool) {
+        if showDock { installMainMenuIfNeeded() }
+
         if showMenuBar {
             if statusItem == nil {
                 let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -132,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
+        installMainMenuIfNeeded()
         popover?.close()
 
         let hosting = NSHostingController(
@@ -151,9 +155,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         newPopover.contentViewController = hosting
         popover = newPopover
 
+        NSApp.activate(ignoringOtherApps: true)
         newPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         newPopover.contentViewController?.view.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func closePopover(_ sender: AnyObject?) {
@@ -178,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     private func openSettingsWindow(preferredScreen: NSScreen?) {
+        installMainMenuIfNeeded()
         if let window = settingsWindow {
             clampSettingsWindowToScreenIfNeeded()
             window.makeKeyAndOrderFront(nil)
@@ -227,6 +232,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         settingsWindow = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func showSettings(_ sender: AnyObject?) {
+        openSettingsWindow(preferredScreen: NSScreen.main)
+    }
+
+    private func installMainMenuIfNeeded() {
+        guard NSApp.mainMenu?.items.isEmpty != false else { return }
+
+        let menuBar = NSMenu()
+        func addMenu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            item.submenu = menu
+            menuBar.addItem(item)
+            return menu
+        }
+
+        let appMenu = addMenu("DeskBridge")
+        appMenu.addItem(withTitle: "关于 DeskBridge", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settings = appMenu.addItem(withTitle: "设置…", action: #selector(showSettings(_:)), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 DeskBridge", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "隐藏其他应用", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 DeskBridge", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let editMenu = addMenu("编辑")
+        editMenu.addItem(withTitle: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
+        let redo = editMenu.addItem(withTitle: "重做", action: NSSelectorFromString("redo:"), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let windowMenu = addMenu("窗口")
+        windowMenu.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        NSApp.mainMenu = menuBar
+        NSApp.windowsMenu = windowMenu
     }
 
     private static func recommendedWindowSize(for visibleFrame: NSRect?) -> NSSize {

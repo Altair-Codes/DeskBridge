@@ -1294,7 +1294,8 @@ struct DisplaySectionView: View {
             }
         }
         .onAppear {
-            state.refreshAvailableCameras()
+            if state.configuration.ambientCamera.enabled { state.refreshAvailableCameras() }
+            state.refreshMiniMaxKeyStatus()
             state.refreshRunningApps()
             state.refreshSolarSchedule()
             latitudeInput = String(format: "%.4f", state.configuration.solarLocation.latitude)

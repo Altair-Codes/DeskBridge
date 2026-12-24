@@ -6,11 +6,12 @@ private typealias IOHIDEventSystemClientRef = OpaquePointer
 private typealias IOHIDServiceClientRef = OpaquePointer
 private typealias IOHIDEventRef = OpaquePointer
 
-private enum IOHIDThermalBridge {
+private final class IOHIDThermalBridge {
     private typealias CreateFn = @convention(c) (CFAllocator?) -> IOHIDEventSystemClientRef?
     private typealias SetMatchingFn = @convention(c) (IOHIDEventSystemClientRef, CFDictionary) -> Int32
-    private typealias CopyServicesFn = @convention(c) (IOHIDEventSystemClientRef) -> CFArray?
-    private typealias CopyPropertyFn = @convention(c) (IOHIDServiceClientRef, CFString) -> CFTypeRef?
+    // 动态加载的 Copy 函数返回由调用方接管的 CF 引用。
+    private typealias CopyServicesFn = @convention(c) (IOHIDEventSystemClientRef) -> Unmanaged<CFArray>?
+    private typealias CopyPropertyFn = @convention(c) (IOHIDServiceClientRef, CFString) -> Unmanaged<CFTypeRef>?
     private typealias CopyEventFn = @convention(c) (IOHIDServiceClientRef, Int64, Int32, Int64) -> IOHIDEventRef?
     private typealias GetFloatValueFn = @convention(c) (IOHIDEventRef, Int32) -> Double
 
@@ -22,41 +23,67 @@ private enum IOHIDThermalBridge {
     private static let fnCopyEvent: CopyEventFn? = load("IOHIDServiceClientCopyEvent")
     private static let fnGetFloatValue: GetFloatValueFn? = load("IOHIDEventGetFloatValue")
 
+    private var client: IOHIDEventSystemClientRef?
+    private var services: [(object: AnyObject, name: String)] = []
+    private var nextDiscoveryAt: TimeInterval = 0
+
+    deinit { reset() }
+
+    func reset() {
+        services.removeAll()
+        if let client {
+            Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(client)).release()
+        }
+        client = nil
+        nextDiscoveryAt = 0
+    }
+
     private static func load<T>(_ symbol: String) -> T? {
         guard let handle, let ptr = dlsym(handle, symbol) else { return nil }
         return unsafeBitCast(ptr, to: T.self)
     }
 
-    static func readTemperaturesByProductName() -> [String: [Double]] {
-        guard let fnCreate,
-              let fnSetMatching,
-              let fnCopyServices,
-              let fnCopyProperty,
-              let fnCopyEvent,
-              let fnGetFloatValue,
-              let client = fnCreate(kCFAllocatorDefault) else {
-            return [:]
-        }
-        defer { Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(client)).release() }
+    private func discoverServices() {
+        reset()
+        guard let create = Self.fnCreate,
+              let setMatching = Self.fnSetMatching,
+              let copyServices = Self.fnCopyServices,
+              let copyProperty = Self.fnCopyProperty,
+              let client = create(kCFAllocatorDefault) else { return }
+        self.client = client
 
         let matching: NSDictionary = ["PrimaryUsagePage": 0xff00, "PrimaryUsage": 5]
-        _ = fnSetMatching(client, matching)
+        _ = setMatching(client, matching)
+        guard let cfServices = copyServices(client)?.takeRetainedValue() else { return }
+        for item in cfServices as NSArray {
+            let object = item as AnyObject
+            let service = OpaquePointer(Unmanaged.passUnretained(object).toOpaque())
+            guard let name = copyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String else { continue }
+            services.append((object, name))
+        }
+    }
 
-        guard let cfServices = fnCopyServices(client) else { return [:] }
-        let services = cfServices as NSArray
+    func readTemperaturesByProductName(matching prefixes: [String]? = nil) -> [String: [Double]] {
+        guard let copyEvent = Self.fnCopyEvent, let getFloatValue = Self.fnGetFloatValue else { return [:] }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextDiscoveryAt {
+            discoverServices()
+            nextDiscoveryAt = now + (services.isEmpty ? 10 : 60)
+        }
 
         var grouped: [String: [Double]] = [:]
-        for item in services {
-            let service = unsafeBitCast(item as AnyObject, to: IOHIDServiceClientRef.self)
-            guard let propRef = fnCopyProperty(service, "Product" as CFString) else { continue }
-            guard let name = propRef as? String else { continue }
-
-            guard let event = fnCopyEvent(service, 15, 0, 0) else { continue }
+        for (object, name) in services {
+            if let prefixes, !prefixes.contains(where: { name.localizedCaseInsensitiveContains($0) }) { continue }
+            let service = OpaquePointer(Unmanaged.passUnretained(object).toOpaque())
+            guard let event = copyEvent(service, 15, 0, 0) else { continue }
             defer { Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(event)).release() }
-            let temp = fnGetFloatValue(event, 15 << 16)
+            let temp = getFloatValue(event, 15 << 16)
             if temp.isFinite, temp > 5.0, temp < 125.0 {
                 grouped[name, default: []].append(temp)
             }
+        }
+        if grouped.isEmpty {
+            nextDiscoveryAt = min(nextDiscoveryAt, now + 10)
         }
         return grouped
     }
@@ -68,17 +95,28 @@ final class TemperatureSensorReader {
         case smcMean(id: String, name: String, category: ThermalSensorCategory, keys: [String])
         case iohidPrefixMean(id: String, name: String, category: ThermalSensorCategory, prefixes: [String])
         case compositeMean(id: String, name: String, category: ThermalSensorCategory, sourceIDs: [String])
+
+        var identity: (id: String, category: ThermalSensorCategory) {
+            switch self {
+            case .smcSingle(let id, _, let category, _), .smcMean(let id, _, let category, _),
+                 .iohidPrefixMean(let id, _, let category, _), .compositeMean(let id, _, let category, _):
+                return (id, category)
+            }
+        }
     }
 
+    private let hid = IOHIDThermalBridge()
     private var bindings: [SensorBinding] = []
     private var discovered = false
 
-    func discoverIfNeeded(smc: SMCClient) {
+    func resetIOHID() { hid.reset() }
+
+    private func discoverIfNeeded(smc: SMCClient) {
         guard !discovered else { return }
         discovered = true
 
         let allKeys = Set(smc.enumerateAllKeys())
-        let hidTemps = IOHIDThermalBridge.readTemperaturesByProductName()
+        let hidTemps = hid.readTemperaturesByProductName()
         let topology = MacHardwareIdentityReader.coreTopology()
         let ssdName = MacHardwareIdentityReader.internalStorageDisplayName()
 
@@ -249,12 +287,29 @@ final class TemperatureSensorReader {
 
     func readAll(smc: SMCClient) -> [TemperatureSensorReading] {
         discoverIfNeeded(smc: smc)
+        return sortReadings(read(bindings, smc: smc))
+    }
 
-        let needsIOHID = bindings.contains {
-            if case .iohidPrefixMean = $0 { return true }
-            return false
+    func readForControl(smc: SMCClient, sensorIDs: Set<String>) -> [TemperatureSensorReading] {
+        discoverIfNeeded(smc: smc)
+        var requiredIDs = sensorIDs
+        for case let .compositeMean(id, _, category, sources) in bindings
+            where category == .cpu || sensorIDs.contains(id) {
+            requiredIDs.formUnion(sources)
         }
-        let hidTemps = needsIOHID ? IOHIDThermalBridge.readTemperaturesByProductName() : [:]
+        let requiredBindings = bindings.filter { binding in
+            let (id, category) = binding.identity
+            return category == .cpu || requiredIDs.contains(id)
+        }
+        return read(requiredBindings, smc: smc)
+    }
+
+    private func read(_ bindings: [SensorBinding], smc: SMCClient) -> [TemperatureSensorReading] {
+        let hidPrefixes = bindings.flatMap { binding -> [String] in
+            if case .iohidPrefixMean(_, _, _, let prefixes) = binding { return prefixes }
+            return []
+        }
+        let hidTemps = hidPrefixes.isEmpty ? [:] : hid.readTemperaturesByProductName(matching: hidPrefixes)
 
         var valueByID: [String: Double] = [:]
         var readings: [TemperatureSensorReading] = []
@@ -301,7 +356,7 @@ final class TemperatureSensorReader {
             }
         }
 
-        return sortReadings(readings)
+        return readings
     }
 
     private func sortReadings(_ readings: [TemperatureSensorReading]) -> [TemperatureSensorReading] {

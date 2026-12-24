@@ -64,6 +64,7 @@ struct FanControlSectionView: View {
                 sensors: state.fanSnapshot.sensors,
                 theme: theme,
                 helperReady: state.fanSnapshot.helperStatus.isReady,
+                defaultStopBelowStart: state.configuration.fanControl.stopFansBelowStartTemp,
                 onApply: { mode, applyToAll in
                     Task {
                         if mode.isManualOverride && !state.fanSnapshot.helperStatus.isReady {
@@ -302,6 +303,35 @@ struct FanControlSectionView: View {
                         Divider().opacity(0.45)
                     }
                 }
+
+                Divider()
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("低于起转温度时关闭风扇（停转待机）")
+                            .font(.subheadline.weight(.medium))
+                        Text(
+                            state.configuration.fanControl.stopFansBelowStartTemp
+                                ? "当前：低于起转温度时不开启风扇（0 RPM 静音停转），达到后再以最低转速起步"
+                                : "当前：低于起转温度时保持风扇开启（以最低转速持续运转）"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Toggle(
+                        "低于起转温度时关闭风扇",
+                        isOn: Binding(
+                            get: { state.configuration.fanControl.stopFansBelowStartTemp },
+                            set: { state.setFanStopBelowStartTemp($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -499,7 +529,13 @@ struct FanControlSectionView: View {
                 row.contextMenu {
                     ForEach(state.fanSnapshot.fans) { fan in
                         Button("用此传感器控制 \(fan.hardware.name)（55–85°C 渐进）") {
-                            let mode = FanControlMode.sensorBased(sensorID: sensor.id, startTempC: 55, maxTempC: 85, curve: .progressive, stopBelowStart: true)
+                            let mode = FanControlMode.sensorBased(
+                                sensorID: sensor.id,
+                                startTempC: 55,
+                                maxTempC: 85,
+                                curve: .progressive,
+                                stopBelowStart: state.configuration.fanControl.stopFansBelowStartTemp
+                            )
                             Task {
                                 if !state.fanSnapshot.helperStatus.isReady {
                                     await state.installFanHelper()
@@ -618,6 +654,7 @@ private struct FanModeConfigSheet: View {
         sensors: [TemperatureSensorReading],
         theme: ResolvedTheme,
         helperReady: Bool,
+        defaultStopBelowStart: Bool = true,
         onApply: @escaping (FanControlMode, Bool) -> Void
     ) {
         self.fan = fan
@@ -638,7 +675,7 @@ private struct FanModeConfigSheet: View {
             _startTempC = State(initialValue: 55)
             _maxTempC = State(initialValue: 85)
             _selectedCurve = State(initialValue: .progressive)
-            _stopBelowStart = State(initialValue: true)
+            _stopBelowStart = State(initialValue: defaultStopBelowStart)
         case .constant(let rpm):
             _selectedTab = State(initialValue: .constant)
             _constantRPM = State(initialValue: min(max(rpm, minRPM), maxRPM))
@@ -646,7 +683,7 @@ private struct FanModeConfigSheet: View {
             _startTempC = State(initialValue: 55)
             _maxTempC = State(initialValue: 85)
             _selectedCurve = State(initialValue: .progressive)
-            _stopBelowStart = State(initialValue: true)
+            _stopBelowStart = State(initialValue: defaultStopBelowStart)
         case .fullBlast:
             _selectedTab = State(initialValue: .constant)
             _constantRPM = State(initialValue: maxRPM)
@@ -654,7 +691,7 @@ private struct FanModeConfigSheet: View {
             _startTempC = State(initialValue: 55)
             _maxTempC = State(initialValue: 85)
             _selectedCurve = State(initialValue: .progressive)
-            _stopBelowStart = State(initialValue: true)
+            _stopBelowStart = State(initialValue: defaultStopBelowStart)
         case .sensorBased(let sensorID, let start, let maxT, let curve, let stop):
             _selectedTab = State(initialValue: .sensorBased)
             _constantRPM = State(initialValue: ((minRPM + maxRPM) / 2.0).rounded())
@@ -773,8 +810,16 @@ private struct FanModeConfigSheet: View {
                         .labelsHidden()
                     }
 
-                    Toggle("未达起转温度时不开启风扇（低温停转）", isOn: $stopBelowStart)
-                        .toggleStyle(.checkbox)
+                    HStack {
+                        Text("低温风扇")
+                            .frame(width: 84, alignment: .leading)
+                        Picker("低温风扇", selection: $stopBelowStart) {
+                            Text("关闭（0 RPM 停转）").tag(true)
+                            Text("开启（最低转速）").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
 
                     Text(
                         stopBelowStart

@@ -56,9 +56,9 @@ final class AppState {
     var memoryFootprintMB: Double = 0
 
     // 鼠标滚轮状态
-    var accessibilityTrusted = MouseScrollController.hasAccessibilityPermission()
-    var signingStatus = CodeSigningDiagnostics.inspectCurrentProcess()
-    var conflictingScrollApps = CodeSigningDiagnostics.detectConflictingScrollApps()
+    var accessibilityTrusted = false
+    @ObservationIgnored private(set) lazy var signingStatus = CodeSigningDiagnostics.inspectCurrentProcess()
+    var conflictingScrollApps: [String] = []
     var mouseScrollActive = false
     var mouseMessage: String?
     var runningApps: [(name: String, bundleID: String)] = []
@@ -88,13 +88,16 @@ final class AppState {
     var activeFrontmostAppName: String?
     var activeColorSourceByDisplay: [CGDirectDisplayID: EffectiveColorSource] = [:]
     var ddcAdvancedByDisplay: [CGDirectDisplayID: DDCAdvancedState] = [:]
-    var miniMaxAPIKeyConfigured = KeychainStore.hasAPIKey()
+    var miniMaxAPIKeyConfigured = false
     var isAnalyzingMiniMax = false
     var miniMaxRecommendation: AIColorRecommendation?
     var miniMaxMessage: String?
 
     private var isSettingsWindowOpen = false
     private var isMenuPopoverOpen = false
+    private var needsDisplayModeOptions: Bool {
+        isSettingsWindowOpen || isMenuPopoverOpen || isApplyingDisplayAction
+    }
 
     private let journal: FileMappingJournalStore
     private let transaction: MappingTransaction
@@ -153,7 +156,8 @@ final class AppState {
 
         displayManager = DisplayManager { [weak self] topologyChanged in
             Task { @MainActor in
-                self?.refreshDisplays(probeDDC: topologyChanged)
+                guard let self else { return }
+                self.refreshDisplays(probeDDC: topologyChanged, includeModeOptions: self.needsDisplayModeOptions)
             }
         }
 
@@ -186,6 +190,7 @@ final class AppState {
                 self?.fanSnapshot = snapshot
             }
         }
+        syncFanService(forceEvaluate: true)
 
         becomeActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -210,14 +215,14 @@ final class AppState {
         }
 
         refreshAll()
-        syncFanService(forceEvaluate: true)
         if configuration.singleKeyMappingEnabled {
             scheduleRememberedKeyboardAutoApply()
         } else {
             recoverOnStart()
         }
-        syncMouseController()
-        syncShortcutController()
+        if configuration.mouseScroll.enabled || configuration.shortcutMapping.enabled {
+            refreshAccessibilityPermission()
+        }
         syncEyeCareTimer()
         syncAppColorController()
         syncAmbientCameraService()
@@ -348,15 +353,12 @@ final class AppState {
     // MARK: - 生命周期与内存治理
 
     func setSettingsWindowOpen(_ open: Bool) {
+        guard isSettingsWindowOpen != open else { return }
         isSettingsWindowOpen = open
         syncFanService(forceEvaluate: open)
         if open {
             refreshAll()
             refreshAccessibilityPermission()
-            refreshRunningApps()
-            if let displayID = selectedDisplay?.id {
-                loadColorProfilesIfNeeded(for: displayID)
-            }
             sampleMemoryFootprint()
         } else {
             trimMemoryCachesIfIdle()
@@ -364,6 +366,7 @@ final class AppState {
     }
 
     func setMenuPopoverOpen(_ open: Bool) {
+        guard isMenuPopoverOpen != open else { return }
         isMenuPopoverOpen = open
         syncFanService(forceEvaluate: open)
         if open {
@@ -385,6 +388,9 @@ final class AppState {
 
     private func trimMemoryCachesIfIdle() {
         guard !isSettingsWindowOpen, !isMenuPopoverOpen else { return }
+        if !isApplyingDisplayAction {
+            refreshDisplays(includeModeOptions: false)
+        }
         trimMemoryCaches()
     }
 
@@ -442,8 +448,8 @@ final class AppState {
 
     func refreshAll() {
         refreshDevices()
-        refreshDisplays(probeDDC: true)
-        updateLoginStatus()
+        refreshDisplays(probeDDC: true, includeModeOptions: needsDisplayModeOptions)
+        if isSettingsWindowOpen { updateLoginStatus() }
     }
 
     func refreshDevices() {
@@ -471,14 +477,16 @@ final class AppState {
         syncShortcutController()
     }
 
-    func refreshDisplays(probeDDC: Bool = false) {
+    func refreshDisplays(probeDDC: Bool = false, includeModeOptions: Bool = true) {
         guard let displayManager else { return }
         let collected = displayManager.collectDisplays(
             preferences: configuration.displayPreferences,
-            probeDDC: probeDDC
+            probeDDC: probeDDC,
+            includeModeOptions: includeModeOptions
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshDisplays(probeDDC: false)
+                guard let self else { return }
+                self.refreshDisplays(includeModeOptions: self.needsDisplayModeOptions)
             }
         }
         if collected != displays {
@@ -968,8 +976,9 @@ final class AppState {
         if trusted != accessibilityTrusted {
             accessibilityTrusted = trusted
         }
-        signingStatus = CodeSigningDiagnostics.inspectCurrentProcess()
-        conflictingScrollApps = CodeSigningDiagnostics.detectConflictingScrollApps()
+        if isSettingsWindowOpen {
+            conflictingScrollApps = CodeSigningDiagnostics.detectConflictingScrollApps()
+        }
         syncMouseController()
         syncShortcutController()
     }
@@ -1583,6 +1592,10 @@ final class AppState {
         availableCameras = AmbientLightCameraService.availableCameras(includeContinuity: false)
     }
 
+    func refreshMiniMaxKeyStatus() {
+        miniMaxAPIKeyConfigured = KeychainStore.hasAPIKey()
+    }
+
     func setAmbientCameraEnabled(_ enabled: Bool) async {
         ambientCameraMessage = nil
         if enabled {
@@ -2023,11 +2036,11 @@ final class AppState {
     }
 
     private func syncAmbientCameraService() {
-        refreshAvailableCameras()
         guard configuration.ambientCamera.enabled else {
             ambientCameraService.stop()
             return
         }
+        refreshAvailableCameras()
         ambientCameraService.start(
             intervalSeconds: configuration.ambientCamera.sampleIntervalSeconds,
             mode: configuration.ambientCamera.samplingMode,
@@ -2216,10 +2229,14 @@ final class AppState {
 
         if let builtIn = BuiltInFanPreset(rawValue: id) {
             configuration.fanControl.activePresetID = builtIn.rawValue
-            configuration.fanControl.fanModes = builtIn.makeFanModes(fanCount: fanCount)
+            configuration.fanControl.fanModes = builtIn.makeFanModes(
+                fanCount: fanCount,
+                stopBelowStart: configuration.fanControl.stopFansBelowStartTemp
+            )
         } else if let custom = configuration.fanControl.customPresets.first(where: { $0.id == id }) {
             configuration.fanControl.activePresetID = custom.id
             configuration.fanControl.fanModes = custom.fanModes
+            syncGlobalStopBelowStartIfConsistent(from: Array(custom.fanModes.values))
         } else {
             return
         }
@@ -2244,10 +2261,42 @@ final class AppState {
             configuration.fanControl.activePresetID = BuiltInFanPreset.auto.rawValue
         } else {
             configuration.fanControl.activePresetID = FanControlPreference.customPresetSentinelID
+            let activeModes = fanSnapshot.fans.map { configuration.fanControl.mode(forFanIndex: $0.hardware.index) }
+            syncGlobalStopBelowStartIfConsistent(
+                from: activeModes.isEmpty ? Array(configuration.fanControl.fanModes.values) : activeModes
+            )
         }
 
         saveConfiguration()
         syncFanService(forceEvaluate: true)
+    }
+
+    func setFanStopBelowStartTemp(_ enabled: Bool) {
+        configuration.fanControl.stopFansBelowStartTemp = enabled
+        for (key, mode) in configuration.fanControl.fanModes {
+            if case .sensorBased(let sensorID, let start, let maxT, let curve, _) = mode {
+                configuration.fanControl.fanModes[key] = .sensorBased(
+                    sensorID: sensorID,
+                    startTempC: start,
+                    maxTempC: maxT,
+                    curve: curve,
+                    stopBelowStart: enabled
+                )
+            }
+        }
+        saveConfiguration()
+        syncFanService(forceEvaluate: true)
+    }
+
+    private func syncGlobalStopBelowStartIfConsistent(from modes: [FanControlMode]) {
+        let stopValues: [Bool] = modes.compactMap { mode in
+            if case .sensorBased(_, _, _, _, let stopBelowStart) = mode {
+                return stopBelowStart
+            }
+            return nil
+        }
+        guard let first = stopValues.first, stopValues.allSatisfy({ $0 == first }) else { return }
+        configuration.fanControl.stopFansBelowStartTemp = first
     }
 
     func restoreAllFansToAuto() {

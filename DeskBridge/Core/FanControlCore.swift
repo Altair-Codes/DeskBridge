@@ -269,12 +269,16 @@ public enum BuiltInFanPreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    public func makeFanModes(fanCount: Int, defaultSensorID: String = ThermalSensorID.cpuAverage) -> [String: FanControlMode] {
+    public func makeFanModes(
+        fanCount: Int,
+        defaultSensorID: String = ThermalSensorID.cpuAverage,
+        stopBelowStart: Bool = true
+    ) -> [String: FanControlMode] {
         guard fanCount > 0 else { return [:] }
         var result: [String: FanControlMode] = [:]
         let mode: FanControlMode
         switch modeTemplate {
-        case .sensorBased(_, let start, let max, let curve, let stopBelowStart):
+        case .sensorBased(_, let start, let max, let curve, _):
             mode = .sensorBased(sensorID: defaultSensorID, startTempC: start, maxTempC: max, curve: curve, stopBelowStart: stopBelowStart)
         default:
             mode = modeTemplate
@@ -296,19 +300,22 @@ public struct FanControlPreference: Codable, Equatable, Sendable {
     public var customPresets: [CustomFanPreset]
     public var restoreAutoOnQuit: Bool
     public var showInMenuBarPopover: Bool
+    public var stopFansBelowStartTemp: Bool
 
     public init(
         activePresetID: String = BuiltInFanPreset.auto.rawValue,
         fanModes: [String: FanControlMode] = [:],
         customPresets: [CustomFanPreset] = [],
         restoreAutoOnQuit: Bool = true,
-        showInMenuBarPopover: Bool = true
+        showInMenuBarPopover: Bool = true,
+        stopFansBelowStartTemp: Bool = true
     ) {
         self.activePresetID = activePresetID
         self.fanModes = fanModes
         self.customPresets = customPresets
         self.restoreAutoOnQuit = restoreAutoOnQuit
         self.showInMenuBarPopover = showInMenuBarPopover
+        self.stopFansBelowStartTemp = stopFansBelowStartTemp
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -317,6 +324,7 @@ public struct FanControlPreference: Codable, Equatable, Sendable {
         case customPresets
         case restoreAutoOnQuit
         case showInMenuBarPopover
+        case stopFansBelowStartTemp
     }
 
     public init(from decoder: Decoder) throws {
@@ -326,6 +334,7 @@ public struct FanControlPreference: Codable, Equatable, Sendable {
         customPresets = try container.decodeIfPresent([CustomFanPreset].self, forKey: .customPresets) ?? []
         restoreAutoOnQuit = try container.decodeIfPresent(Bool.self, forKey: .restoreAutoOnQuit) ?? true
         showInMenuBarPopover = try container.decodeIfPresent(Bool.self, forKey: .showInMenuBarPopover) ?? true
+        stopFansBelowStartTemp = try container.decodeIfPresent(Bool.self, forKey: .stopFansBelowStartTemp) ?? true
     }
 
     public func mode(forFanIndex index: Int) -> FanControlMode {

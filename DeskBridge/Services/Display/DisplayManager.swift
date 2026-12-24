@@ -13,7 +13,7 @@ final class DisplayManager {
     private let ddcController = DDCController()
     private let colorService = DisplayColorService()
     private let overrideService = NativeHiDPIOverrideService()
-    private let skyLight = SkyLightDisplayService.shared
+    private var skyLight: SkyLightDisplayService { .shared }
 
     private let canChangeBrightnessFn: DisplayServicesCanChangeFn?
     private let getBrightnessFn: DisplayServicesGetBrightnessFn?
@@ -58,9 +58,11 @@ final class DisplayManager {
         CGDisplayRegisterReconfigurationCallback(Self.reconfigCallback, Unmanaged.passUnretained(self).toOpaque())
 
         // 仅检查上次软重连是否因断电/强退中断，绝不自动切换任何分辨率或缩放档位
-        Task { [skyLight, onDisplaysChanged] in
-            await skyLight.recoverStrandedDisplaysIfNeeded()
-            onDisplaysChanged(true)
+        if SkyLightDisplayService.hasPendingReconnect {
+            Task { [skyLight, onDisplaysChanged] in
+                await skyLight.recoverStrandedDisplaysIfNeeded()
+                onDisplaysChanged(true)
+            }
         }
     }
 
@@ -98,19 +100,20 @@ final class DisplayManager {
     func collectDisplays(
         preferences: [String: DisplayPreference],
         probeDDC: Bool,
+        includeModeOptions: Bool,
         onDDCProbed: @escaping @Sendable (CGDirectDisplayID) -> Void
     ) -> [DisplayInfo] {
         let physicalIDs = fetchOnlineDisplayIDs()
         lastOnlineDisplayIDs = Set(physicalIDs)
 
-        let screenNamesByID = Dictionary(
+        let screenNamesByID = includeModeOptions ? Dictionary(
             uniqueKeysWithValues: NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, String)? in
                 guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
                     return nil
                 }
                 return (CGDirectDisplayID(number.uint32Value), screen.localizedName)
             }
-        )
+        ) : [:]
 
         var displays: [DisplayInfo] = []
         for displayID in physicalIDs {
@@ -127,7 +130,7 @@ final class DisplayManager {
                 displayID: displayID
             )
 
-            let allCGModes = copyAllModes(for: displayID)
+            let allCGModes = includeModeOptions ? copyAllModes(for: displayID) : []
             let currentCGMode = CGDisplayCopyDisplayMode(displayID)
             let cgDescriptors = allCGModes.map {
                 DisplayModeDescriptor(
@@ -139,7 +142,9 @@ final class DisplayManager {
                 )
             }
 
-            let overrideStatus = isBuiltIn ? .notInstalled : overrideService.inspectStatus(vendorID: vendor, productID: model)
+            let overrideStatus: DisplayOverrideStatus = includeModeOptions && !isBuiltIn
+                ? overrideService.inspectStatus(vendorID: vendor, productID: model)
+                : .notInstalled
             let overrideBackedSizes: [CustomLogicalResolution] = {
                 if case let .installedValid(resolutions) = overrideStatus {
                     return resolutions
@@ -148,27 +153,32 @@ final class DisplayManager {
             }()
 
             // 优先从 CoreDisplay / IOMobileFramebuffer 读取 EDID 真实硬件原生像素，防止 Override 8 字节 2× 缓冲被误判为面板物理像素
-            let nativeSize = resolveNativePixels(
+            let nativeSize = includeModeOptions ? resolveNativePixels(
                 vendorID: vendor,
                 productID: model,
                 modes: cgDescriptors,
                 overrideBackedLogicalSizes: overrideBackedSizes,
                 fallbackMode: currentCGMode,
                 displayID: displayID
-            )
+            ) : (width: currentCGMode?.pixelWidth ?? CGDisplayPixelsWide(displayID),
+                 height: currentCGMode?.pixelHeight ?? CGDisplayPixelsHigh(displayID))
             let validHzSet = extractValidPhysicalRefreshRatesHz(modes: allCGModes, nativeSize: nativeSize)
-            let skyLightModes = skyLight.usableModes(for: displayID, validRefreshRatesHz: isBuiltIn ? [] : validHzSet)
+            let skyLightModes = includeModeOptions
+                ? skyLight.usableModes(for: displayID, validRefreshRatesHz: isBuiltIn ? [] : validHzSet)
+                : []
 
-            if probeDDC || modeMetadataCache[displayID] == nil {
+            if includeModeOptions, probeDDC || modeMetadataCache[displayID] == nil {
                 modeMetadataCache[displayID] = skyLight.fetchModeMetadata(for: displayID)
             }
-            let modeMeta = modeMetadataCache[displayID] ?? [:]
+            let modeMeta = includeModeOptions ? (modeMetadataCache[displayID] ?? [:]) : [:]
 
             var mergedDescriptors = cgDescriptors
             mergedDescriptors.append(contentsOf: skyLightModes.map(\.descriptor))
 
-            let activeSLMode = skyLight.currentMode(for: displayID)
-                ?? skyLight.activeSkyLightMode(for: displayID, ioDisplayModeID: currentCGMode?.ioDisplayModeID)
+            let activeSLMode = includeModeOptions
+                ? (skyLight.currentMode(for: displayID)
+                   ?? skyLight.activeSkyLightMode(for: displayID, ioDisplayModeID: currentCGMode?.ioDisplayModeID))
+                : nil
             let currentIsVRR = activeSLMode.flatMap { modeMeta[$0.modeNumber]?.isVariableRefreshRate } ?? false
             let currentBitsPerSample = activeSLMode?.bitsPerSample ?? 8
 
@@ -213,28 +223,28 @@ final class DisplayManager {
                 totalPhysicalDisplayCount: physicalIDs.count
             )
 
-            let refreshOptions = buildRefreshOptions(
+            let refreshOptions = includeModeOptions ? buildRefreshOptions(
                 cgModes: allCGModes,
                 skyLightModes: skyLightModes,
                 modeMeta: modeMeta,
                 activeModeNumber: activeSLMode?.modeNumber,
                 currentDescriptor: currentDescriptor
-            )
-            let modeItems = buildModeItems(
+            ) : []
+            let modeItems = includeModeOptions ? buildModeItems(
                 skyLightModes: skyLightModes,
                 cgModes: allCGModes,
                 modeMeta: modeMeta,
                 activeModeNumber: activeSLMode?.modeNumber,
                 currentDescriptor: currentDescriptor
-            )
-            let colorDepthOptions = buildColorDepthOptions(
+            ) : []
+            let colorDepthOptions = includeModeOptions ? buildColorDepthOptions(
                 skyLightModes: skyLightModes,
                 currentDescriptor: currentDescriptor
-            )
-            let rotationDegrees = skyLight.currentRotationDegrees(for: displayID)
-            let underscanRatio = isBuiltIn ? nil : skyLight.getUnderscan(for: displayID)
+            ) : []
+            let rotationDegrees = includeModeOptions ? skyLight.currentRotationDegrees(for: displayID) : 0
+            let underscanRatio = includeModeOptions && !isBuiltIn ? skyLight.getUnderscan(for: displayID) : nil
             let sizeMM = CGDisplayScreenSize(displayID)
-            let canSoftReconnect = !isBuiltIn && skyLight.canSoftReconnect(displayID: displayID)
+            let canSoftReconnect = includeModeOptions && !isBuiltIn && skyLight.canSoftReconnect(displayID: displayID)
 
             let (brightnessMode, brightnessValue) = resolveBrightnessState(
                 displayID: displayID,
@@ -277,7 +287,7 @@ final class DisplayManager {
                 colorDepthOptions: colorDepthOptions,
                 currentBitsPerSample: currentBitsPerSample,
                 rotationDegrees: rotationDegrees,
-                canRotate: !isBuiltIn && skyLight.canSetRotation,
+                canRotate: includeModeOptions && !isBuiltIn && skyLight.canSetRotation,
                 underscanRatio: underscanRatio,
                 hiDPIEvaluation: evaluation,
                 overrideStatus: overrideStatus,
@@ -841,6 +851,7 @@ final class DisplayManager {
     }
 
     func releaseNonEssentialCaches() {
+        modeMetadataCache.removeAll()
         ddcController.cancelPendingWrites()
     }
 

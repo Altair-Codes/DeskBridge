@@ -102,7 +102,7 @@ final class SkyLightDisplayService: @unchecked Sendable {
     private let setRotationFn: SetRotationFn?
     private let getUnderscanFn: GetUnderscanFn?
     private let setUnderscanFn: SetUnderscanFn?
-    private let monitorPanelHandle: UnsafeMutableRawPointer?
+    private static let monitorPanelHandle = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)
 
     struct MPModeMetadata: Sendable {
         let isVariableRefreshRate: Bool
@@ -111,9 +111,13 @@ final class SkyLightDisplayService: @unchecked Sendable {
         let isNative: Bool
     }
 
-    private var pendingReconnectFileURL: URL {
+    private static var pendingReconnectFileURL: URL {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return root.appendingPathComponent("DeskBridge/pending-reconnect.json")
+    }
+
+    static var hasPendingReconnect: Bool {
+        FileManager.default.fileExists(atPath: pendingReconnectFileURL.path)
     }
 
     private init() {
@@ -141,7 +145,6 @@ final class SkyLightDisplayService: @unchecked Sendable {
         setRotationFn = resolve(["SLSSetDisplayRotation"], as: SetRotationFn.self)
         getUnderscanFn = resolve(["SLSDisplayGetUnderscan"], as: GetUnderscanFn.self)
         setUnderscanFn = resolve(["SLSDisplaySetUnderscan"], as: SetUnderscanFn.self)
-        monitorPanelHandle = dlopen("/System/Library/PrivateFrameworks/MonitorPanel.framework/MonitorPanel", RTLD_LAZY)
     }
 
     var canListAndConfigureModes: Bool {
@@ -301,7 +304,7 @@ final class SkyLightDisplayService: @unchecked Sendable {
 
     /// 读取 MonitorPanel 私有辅助元数据，区分可变刷新率 (VRR, 例如 48-165Hz) 与默认/原生标记。
     func fetchModeMetadata(for displayID: CGDirectDisplayID) -> [Int32: MPModeMetadata] {
-        guard monitorPanelHandle != nil,
+        guard Self.monitorPanelHandle != nil,
               let cls = NSClassFromString("MPDisplay") as? NSObject.Type else {
             return [:]
         }
@@ -569,19 +572,19 @@ final class SkyLightDisplayService: @unchecked Sendable {
     }
 
     private func loadPendingReconnects() -> [PendingReconnect] {
-        guard let data = try? Data(contentsOf: pendingReconnectFileURL) else { return [] }
+        guard let data = try? Data(contentsOf: Self.pendingReconnectFileURL) else { return [] }
         return (try? JSONDecoder().decode([PendingReconnect].self, from: data)) ?? []
     }
 
     private func savePendingReconnects(_ items: [PendingReconnect]) {
-        let dir = pendingReconnectFileURL.deletingLastPathComponent()
+        let dir = Self.pendingReconnectFileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(items) {
-            try? data.write(to: pendingReconnectFileURL, options: .atomic)
+            try? data.write(to: Self.pendingReconnectFileURL, options: .atomic)
         }
     }
 
     private func clearPendingReconnects() {
-        try? FileManager.default.removeItem(at: pendingReconnectFileURL)
+        try? FileManager.default.removeItem(at: Self.pendingReconnectFileURL)
     }
 }
